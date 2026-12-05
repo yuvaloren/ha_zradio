@@ -190,6 +190,11 @@ echo "-- a VM that hangs or panics comes back by itself"
 vm "$T/kp"; inst "$T/kp" --conf "$T/kp/my.conf" --run
 check "kernel.panic: the VM reboots 10 s after a panic, and the setting is applied at once" bash -c 'grep -q "^kernel.panic = 10$" "$1/root/etc/sysctl.d/90-zradio.conf" && grep -q "kernel.panic = 10 is in effect" "$1/out"' _ "$T/kp"
 check "no watchdog device here: no watchdog setting, and said" bash -c '[ ! -e "$1/root/etc/systemd/system.conf.d/90-zradio-watchdog.conf" ] && grep -q "no watchdog device" "$1/out"' _ "$T/kp"
+check "no cloud-init here (no /etc/cloud): no drop-in, and said" bash -c '[ ! -e "$1/root/etc/cloud/cloud.cfg.d/90-zradio-keep-host-keys.cfg" ] && grep -q "no cloud-init on this VM" "$1/out"' _ "$T/kp"
+vm "$T/ci"; mkdir -p "$T/ci/root/etc/cloud"; inst "$T/ci" --conf "$T/ci/my.conf" --run
+check "cloud-init here: a drop-in keeps the SSH host keys at a boot it takes for a new instance (ssh_deletekeys: false), 0644" bash -c '[ "$2" = 0 ] && grep -qx "ssh_deletekeys: false" "$1/root/etc/cloud/cloud.cfg.d/90-zradio-keep-host-keys.cfg" && [ "$(stat -c %a "$1/root/etc/cloud/cloud.cfg.d/90-zradio-keep-host-keys.cfg")" = 644 ]' _ "$T/ci" "$RC"
+inst "$T/ci" --run
+check "…run again: current" bash -c 'grep -q "/etc/cloud/cloud.cfg.d/90-zradio-keep-host-keys.cfg is current" "$1/out"' _ "$T/ci"
 vm "$T/wd"; : > "$T/wd/watchdog"; ZRADIO_INSTALL_WATCHDOG="$T/wd/watchdog" inst "$T/wd" --conf "$T/wd/my.conf" --run
 check "a watchdog device: systemd feeds it (RuntimeWatchdogSec=30s), and systemd is re-executed to take it now" bash -c '[ "$2" = 0 ] && grep -q "^RuntimeWatchdogSec=30s$" "$1/root/etc/systemd/system.conf.d/90-zradio-watchdog.conf" && grep -q "^systemctl daemon-reexec" "$1/calls"' _ "$T/wd" "$RC"
 : > "$T/wd/calls"; ZRADIO_INSTALL_WATCHDOG="$T/wd/watchdog" inst "$T/wd" --run

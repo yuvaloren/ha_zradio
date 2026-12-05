@@ -52,6 +52,11 @@ this VM is the active: `zradio-sync run --reason device-change`, as a child — 
 change-seen is also dropped, with no sync, when the last sync on record ($STATE/last-sync.json; its gen is the moment
 its read began) read $QUIET s or more after the request: the nightly sync, a catch-up or the tick's retry did what
 this one would do. A read that began INSIDE the five minutes does not count: the device may have joined after it.
+A VM that gave the radios up before that sync (a node's reboot, a switch, a failover) KEEPS the change: change-seen
+becomes $STATE/unsynced-change (`result=kept`). These sticks hold a member the peer lacks, so the peer's sync must not
+write over them: zradio-sync's standby refuses it (REFUSED newer) and the newer copy takes the radios back. A sync FROM
+this VM later, or `zradio-sync drop-mine`, settles it. (Until 2026-12, the mark was dropped here — "the new active's
+sync covers it" — and a device added in the last minutes of a turn was written over by the copy that lacked it.)
 At most $MAX_PER_DAY device-change syncs start in 24 h (each is a pause for Home Assistant): past that, one loud line
 and the nightly sync covers it. Over-triggering (an inclusion started and canceled) costs one sync; a missed request
 costs nothing the nightly sync does not repair.
@@ -146,6 +151,7 @@ RADIOS = "radios.conf"           # its path, as zradio-common.sh found it (setup
 MIN_REQUEST = {"zwave": 2, "zigbee": 5}          # a one-byte Z-Wave ACK/NAK/CAN asks for no answer; a ZNP frame is 5+ bytes
 ZIGBEE_PARSED = True                             # False for a Zigbee family whose frames this watcher does not know
 SEEN = os.path.join(STATE, "change-seen")
+UNSYNCED = os.path.join(STATE, "unsynced-change")   # the change kept when this VM gave the role up before its sync
 STARTS = os.path.join(STATE, "change-syncs")      # one epoch per line: the device-change syncs started in the last 24 h
 LAST = os.path.join(STATE, "last-sync.json")      # zradio-sync's record of the last sync the standby confirmed
 WEDGED = os.path.join(STATE, "stick-wedged")      # zradio-serve check fails while this exists; zradio-serve hush clears it
@@ -375,6 +381,12 @@ def last_read():
     except Exception: return None
 
 
+def keep_unsynced():
+    """change-seen becomes unsynced-change (its time kept: the newer of the two marks wins)."""
+    try: os.replace(SEEN, UNSYNCED)
+    except OSError: pass
+
+
 def drop_mark(mark=None):
     """change-seen removed — with a mark: only when no request touched it since."""
     try:
@@ -426,8 +438,10 @@ def maybe_sync(now, mono, state):
     age = now - mark
     if age < QUIET: return
     if not (role() == "MASTER" and serving()):
-        drop_mark()
-        log("result=dropped this VM is not the active any more: the mark is dropped (the new active's sync covers it)")
+        keep_unsynced()
+        log("result=kept this VM is not the active any more and the change never reached the peer: it is kept as "
+            "unsynced-change — these sticks hold what the peer lacks, so no sync is written over them (a sync from this "
+            "VM, or zradio-sync drop-mine, settles it)")
         return
     read = last_read()
     if read is not None and read >= int(mark) + QUIET:          # whole seconds on both sides: gen has no fractions

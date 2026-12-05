@@ -400,6 +400,17 @@ if [ -e "$WDOG" ]; then
   printf '# zradio (install.sh): systemd feeds the VM'"'"'s watchdog; a hung VM is reset after %s s\n[Manager]\nRuntimeWatchdogSec=%ss\n' "$WATCHDOG_S" "$WATCHDOG_S" > "$TMP/watchdog"
   put "$TMP/watchdog" /etc/systemd/system.conf.d/90-zradio-watchdog.conf 644
 else ok "no watchdog device ($WDOG): a hung machine is not reset by one (a radio VM the node made has one)"; fi
+# cloud-init keeps this VM's SSH host keys when it takes a boot for a new machine's. Proxmox makes the instance-id from
+# the VM's cloud-init data (user-data + network-config, where a VM that sets no DNS gets its node's), so a change there
+# — the node's DNS servers, an address — makes the next cold boot a "new instance", and cloud-init's default deletes the
+# host keys and makes new ones: the peer's pin (zradio-sync) no longer matches and the sync stops (2026-12-04). The
+# node's helper pairs the two again when that happens (host/hook.sh); this keeps it from happening. Only where cloud-init
+# is installed; its first boot, which made the keys, is long past when this runs.
+if [ -d "$R/etc/cloud" ]; then
+  printf '%s\n' '# zradio (install.sh): a boot cloud-init takes for a new instance (Proxmox gives one whenever the VM'"'"'s' \
+    '# cloud-init data changes) keeps the SSH host keys: the other radio VM pins them for the sync' 'ssh_deletekeys: false' > "$TMP/cloudkeys"
+  put "$TMP/cloudkeys" /etc/cloud/cloud.cfg.d/90-zradio-keep-host-keys.cfg 644
+else ok "no cloud-init on this VM: its SSH host keys change only when someone changes them"; fi
 # A stick that appears (plugged in, its port switched on again, its USB device given back to the driver) powers up with
 # its receiver on: zradio-serve hush silences it at once, and takes back a request for its power. A no-op on a VM that serves.
 printf '%s\n' '# zradio (install.sh): a USB serial port that appears is a radio stick coming back: zradio-serve hush looks at it at once' \

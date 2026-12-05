@@ -200,17 +200,20 @@ usb_host_lines() { # usb_host_lines <vmid> <name> <the VM runs: yes|no>: a stick
   [ $USB_CHANGES -gt 0 ] || [ $USB_LEFT -gt 0 ] || ok "$name's sticks are named directly (host=): it starts with or without them"
 }
 helper_setup() { # helper_setup <vmid> <name> <the VM runs: yes|no> <stick power: yes|no>: the hookscript's helper for a VM that
-  # runs already (a VM that starts gets it from its post-start). Started when it is not there; started again on a new hookscript.
-  [ "$3" = yes ] && [ "$4" = yes ] || return 0
-  local unit="zradio-heal-$1.service"
-  if systemctl is-active --quiet "$unit" 2>/dev/null && [ "${HOOK_FILE_NEW:-0}" = 0 ]; then ok "$2's helper runs on $NODE ($unit): it switches the sticks' power when $2 asks"; return 0; fi
+  # runs already (a VM that starts gets it from its post-start). Started when it is not there; started again on a new
+  # hookscript. Every radio VM has one: it re-pairs the sync link when a peer's host key changed, and with stick power it
+  # also switches the sticks' power when the VM asks.
+  [ "$3" = yes ] || return 0
+  local unit="zradio-heal-$1.service" what
+  what="it re-pairs $2's sync link when the peer's host key changed$([ "$4" = yes ] && echo ", and switches the sticks' power off and on when $2 asks")"
+  if systemctl is-active --quiet "$unit" 2>/dev/null && [ "${HOOK_FILE_NEW:-0}" = 0 ]; then ok "$2's helper runs on $NODE ($unit): $what"; return 0; fi
   HOOK_CHANGES=$((HOOK_CHANGES + 1))
   if [ "$RUN" = 1 ]; then
     systemctl stop "$unit" 2>/dev/null || true
     "$SNIPDIR/$HOOK_FILE" "$1" post-start >/dev/null 2>&1
-    if systemctl is-active --quiet "$unit" 2>/dev/null; then done_ "$2's helper on $NODE ($unit): it switches the sticks' power off and on when $2 asks"
-    else warn "$2's helper did not start on $NODE ($SNIPDIR/$HOOK_FILE $1 post-start; journalctl -t zradio): until $2's next start, its sticks' power is not switched when it asks"; fi
-  else would "start $2's helper on $NODE ($unit): it switches the sticks' power off and on when $2 asks, 3 times a day at most"; fi
+    if systemctl is-active --quiet "$unit" 2>/dev/null; then done_ "$2's helper on $NODE ($unit): $what"
+    else warn "$2's helper did not start on $NODE ($SNIPDIR/$HOOK_FILE $1 post-start; journalctl -t zradio): until $2's next start, its sync link is not re-paired$([ "$4" = yes ] && echo " and its sticks' power is not switched when it asks")"; fi
+  else would "start $2's helper on $NODE ($unit): $what$([ "$4" = yes ] && echo ", 3 times a day at most")"; fi
 }
 hook_setup() { # hook_setup <vmid> <name> <attach: yes|no>: this node's copy of the hookscript, the VM's stick power, and the
   # hook on the VM (no: qm create attaches it). Needs SNIP and SNIPDIR. Counts in HOOK_CHANGES what was not as it should be.

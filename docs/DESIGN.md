@@ -160,7 +160,8 @@ The serving VM's sticks are read and the standby's are written (`zradio-sync`). 
 - five quiet minutes after a device was added or removed. `zradio-change-watch` reads the packets Home Assistant
   sends to the sticks' ports and looks for the requests that change a network's membership. At most 6 such syncs
   start in a day. The request stays noted until a sync has read the sticks after the quiet time: one that failed, or
-  found another sync running, does not lose it.
+  found another sync running, does not lose it. A VM that loses the role before that sync keeps the note
+  (`unsynced-change`): its sticks still hold a change the other VM may lack (below, "The newer copy").
 
 One sync runs at a time. A second one ends at once with exit code 75, which the units count as no failure.
 
@@ -200,10 +201,48 @@ itself on a VM that does not serve, and up and hush look at those marks under it
 end names the network it was for, and only a good write of that network clears it. A failed sync is retried without
 a second read; a failed read waits 15 minutes, doubling, 6 hours at most, because each read is a pause.
 
+**The newer copy.** A sync copies whole sticks one way and never merges, so which copy it writes over matters.
+Which VM serves is decided by keepalived (a node's upgrade, a failure), not by which copy is newer: during a split
+(the sync link down) a device can be added on one VM and the role then move to the other. The rule: the copy that
+was changed more recently is kept, and the radios move to it only when it has everything the other has.
+
+- Before a write, the standby reads its own sticks (never writes them): the Z-Wave nodes with the protocol info the
+  controller keeps of each from its inclusion (`zradio-probe.py --node-info`), and the Zigbee devices in the
+  coordinator's backup. The set carries the same of the serving VM's sticks. A member the standby holds counts as its
+  own only when it is in neither the set nor what its sticks held right after its last write
+  (`/var/lib/zradio/members-baseline.json`, read again after each write): a device the serving VM removed since is
+  not the standby's. A standby that holds a member of its own, or keeps a device change it saw as the serving VM
+  (`unsynced-change`), refuses the write:
+  `REFUSED newer change=… extra=N lacks=N extra_ids=… lacks_ids=…`. The same node id with other protocol info on
+  each side (an id given to another device while they were apart) counts on both sides. A stick that could not be
+  read for the check is not written either (`REFUSED unchecked`; the serving VM tries again). A stick of another
+  network (another home ID, another coordinator) is no copy: it is written, as on a rebuilt standby. So is a standby
+  that is in doubt anyway (`standby-dirty`), and one whose set carries no members (an older kit's).
+- The serving VM then decides. The standby lacks nothing it has, and it holds no change of its own: **handover**.
+  The standby raises its Zigbee frame counter above the serving one's (`raise`: devices that heard this VM's
+  coordinator ignore frames below what they last saw), and
+  `zradio-switch --run --no-sync` gives it the radios; it syncs this VM next (`event=sync result=handover`). Both
+  changed while apart (each holds something the other lacks, or this VM holds a change too): **conflict**. Nothing is
+  synced, nobody is switched, and a person decides (`event=sync result=conflict`, loud, again every 6 hours, with
+  the members on a `result=note` line and in `/var/lib/zradio/sync-conflict.json`). Until then the nightly sync and
+  the tick read nothing.
+- A person decides with `zradio-sync drop-mine` on the VM whose copy goes: its marks are dropped and the next set is
+  written over its sticks without the check (once, within 24 hours). On a VM that serves it is refused: to keep the
+  standby's copy, `zradio-switch --run --no-sync` there first, then `drop-mine` on it. The tick syncs at once after
+  a `drop-mine`.
+
 **Trust between the two VMs.** One ssh key per VM, made at install. In the other VM's `authorized_keys` it may run
-one command (`zradio-sync serve-ssh`: hello, receive, poke, yield), from the peer's address only, with `restrict`.
-Each VM's host key is pinned on the other. The set at rest is root-only, and no key, NVM byte or Zigbee network key
-goes to stdout or the journal.
+one command (`zradio-sync serve-ssh`: hello, receive, poke, yield, raise), from the peer's address only, with
+`restrict`. Each VM's host key is pinned on the other. The set at rest is root-only, and no key, NVM byte or Zigbee
+network key goes to stdout or the journal. A hello that fails says why (`link=host-key-changed`, `auth`, `refused`,
+`timeout`, `unreachable`, with ssh's own line); `zradio-sync link-status` asks once.
+
+A VM's host keys change when cloud-init takes a boot for a new machine's: Proxmox makes the cloud-init instance-id
+from the VM's cloud-init data (user-data and network-config, and a VM that sets no DNS gets its node's DNS there), so
+a change to it makes the next cold boot a new instance, and cloud-init's default makes new host keys (*seen*
+2026-12-04, on both VMs of the reference pair, at the node upgrades' reboots: the sync stopped for two days).
+The guest installer keeps them (`/etc/cloud/cloud.cfg.d/90-zradio-keep-host-keys.cfg`, `ssh_deletekeys: false`),
+and the node's helper pairs the two again if they change anyway (`host/hook.sh`, below).
 
 ## Who serves when it is not obvious
 
@@ -229,7 +268,8 @@ change together under one lock, which the notify script takes as well.
 ## The planned switch
 
 `zradio-switch --run`, in the VM that serves. It checks that the standby answers and is ready, syncs first when the
-standby does not hold the last copy, and stops keepalived: the last advert has priority 0, so the standby takes the
+standby does not hold the last copy or this VM holds a device change it has not synced (`--no-sync`: never; the
+handover above uses it, because there the standby's copy is the one to keep), and stops keepalived: the last advert has priority 0, so the standby takes the
 address at once. When the standby says it serves, keepalived is started again here, as the standby (*measured*:
 Z-Wave back after 1.3 s, Zigbee after 7 s). If the standby does not take the role in 20 s, this VM takes it back.
 A switch that is interrupted (Ctrl-C, a dropped session) starts keepalived here again on its way out, and one that
@@ -409,15 +449,25 @@ hub port whose power can be switched, the hookscript switches it:
 - **never at the node's boot.** Ports that are switched off at boot and on again by the start put a power-on into
   every boot (*measured*: of two boots that did, both left the node without its radio VM). What a boot leaves on
   the air until the VM silences its sticks is a Z-Wave receiver, for the seconds the VM takes to start.
-- **off and on while the VM runs, when the VM asks.** A stick that stays silent after a soft reset and a USB
-  re-bind, or whose serial port stays away, needs its power cycled, and only the node can do that. The hookscript's
-  `post-start` starts a helper, the unit `zradio-heal-<vmid>` (`systemd-run`: no file of it is installed, and it
-  ends with the VM). Every 5 minutes it asks the VM through the guest agent (`zradio-serve power-wanted`: one `qm`
-  a look, which is all it costs the node). A VM that
+- **off and on while the VM runs, when the VM asks** (the helper, below). A stick that stays silent after a soft reset and a USB
+  re-bind, or whose serial port stays away, needs its power cycled, and only the node can do that. The helper asks
+  the VM (`zradio-serve power-wanted`). A VM that
   serves, or is about to, never asks. When it asks, the ports go off for 3 s and on again, the VM is told
   (`power-done`), and the stick is looked at as soon as its port is back. At most 3 times in 24 hours, 15 minutes
   apart, and never while another running VM of the node has one of the sticks. There is no setting for it; it needs
   `--stick-power`, because without the ports there is nothing to switch.
+
+**The helper.** The hookscript's `post-start` starts it for every radio VM: the unit `zradio-heal-<vmid>`
+(`systemd-run`: no file of it is installed, and it ends with the VM). Every 5 minutes it asks the VM, in one call
+through the guest agent (one `qm` a look, which is all it costs the node), about its sticks' power (with
+`--stick-power`) and about its sync link (`zradio-sync link-status`). When the peer's host key is not the one pinned
+(`host-key-changed`) or the peer refuses this VM's sync key (`auth`), it pairs the two again: it reads each VM's keys
+from the VM itself (`zradio-sync keys`) through Proxmox — the cluster's own channel, not the network the pin protects
+— and runs `zradio-sync trust` in each with the other's. The peer is the running VM tagged `zradio` whose keys say
+its address is this VM's `PEER`; it must name this VM as its peer. Then the link is asked again
+(`event=hook result=repinned`, or `repin-refused` once, with the reason, until the link works). A link that fails
+otherwise (the peer down, the network) is left to the sync's own lines. `REPIN=0` in the VM's
+`zradio-hook-<vmid>.conf` turns this off.
 
 The kit does not look for the port. Whether a hub cuts a port's power or only disconnects it cannot be read from
 the node (many hubs say they switch and do not), so the ports are named: `./install.sh --sticks` lists the hub
@@ -431,7 +481,7 @@ A backup of a **stopped** radio VM in stop mode starts it for the length of the 
 that long, with nothing that silences them.
 
 Every run leaves a line in the node's journal: `journalctl -t zradio` (`event=hook result=ok waited_s=…`,
-`started-without`, `refused`, `left-on`, `cycled`, `capped`, `held`, `fail`).
+`started-without`, `refused`, `left-on`, `cycled`, `capped`, `held`, `repinned`, `repin-refused`, `fail`).
 
 ## The third vote (`vote/install.sh`, `host/qdevice.sh`)
 

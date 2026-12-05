@@ -41,10 +41,11 @@ EOF
     start) $rec; [ -f '$d/nostart' ] && exit 1; echo 1 > '$d/ser2net';;
     stop)  $rec; echo 0 > '$d/ser2net';;
     *) $rec; exit 9;; esac"
-  fake "$d/bin" ssh "$rec; [ -f '$d/ssh-down' ] && exit 255; cmd=\"\${*: -1}\"; [ ! -f '$d/hello-drops-role' ] || echo 'BACKUP 2026-11-12T00:00:00Z priority=100' > '$d/run/role'; ( . '$pd/env.sh'; SSH_ORIGINAL_COMMAND=\"\$cmd\" bash '$TOOL' serve-ssh )"
+  fake "$d/bin" ssh "$rec; [ -f '$d/ssh-down' ] && exit 255; [ -f '$d/ssh-hostkey' ] && { echo '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@' >&2; echo 'Host key verification failed.' >&2; exit 255; }; cmd=\"\${*: -1}\"; [ ! -f '$d/hello-drops-role' ] || echo 'BACKUP 2026-11-12T00:00:00Z priority=100' > '$d/run/role'; ( . '$pd/env.sh'; SSH_ORIGINAL_COMMAND=\"\$cmd\" bash '$TOOL' serve-ssh )"
   fake "$d/bin" zigpy "$rec; flock -n '$d/run/sticks.lock' true && echo free > '$d/lock-during-zigpy' || echo held > '$d/lock-during-zigpy'; [ -f '$d/zb-fail' ] && { echo 'Traceback: no SRSP'; exit 1; }
     key=$NETKEY; pan=1a2b; [ -f '$d/zb-blank' ] && { key=00000000000000000000000000000000; pan=ffff; }
-    printf '{\"coordinator_ieee\": \"00124b00aabbccdd\", \"pan_id\": \"%s\", \"channel\": 25, \"extended_pan_id\": \"dd\", \"network_key\": {\"key\": \"%s\", \"frame_counter\": 4943413, \"sequence_number\": 0}, \"devices\": [{}, {}, {}], \"metadata\": {}}\n' \"\$pan\" \"\$key\" > \"\$5\""
+    devs='[{}, {}, {}]'; [ -f '$d/zb-devices' ] && devs=\$(cat '$d/zb-devices')
+    printf '{\"coordinator_ieee\": \"00124b00aabbccdd\", \"pan_id\": \"%s\", \"channel\": 25, \"extended_pan_id\": \"dd\", \"network_key\": {\"key\": \"%s\", \"frame_counter\": 4943413, \"sequence_number\": 0}, \"devices\": %s, \"metadata\": {}}\n' \"\$pan\" \"\$key\" \"\$devs\" > \"\$5\""
   printf '#!/usr/bin/env bash\n. %q\nexec bash %q "$@"\n' "$d/env.sh" "$TOOL" > "$d/self"; chmod +x "$d/self"
   cat > "$d/probe.py" <<EOF
 import json, os, sys
@@ -57,7 +58,18 @@ if "--rf-receive" in sys.argv:
         print("   FAIL  Z-Wave on /dev/zradio-zwave: SetRFReceiveMode: no answer (CAN; CAN)", file=sys.stderr); sys.exit(1)
     print("   NOTE  Z-Wave: RF receive mode %s (SetRFReceiveMode answered success)" % m.upper(), file=sys.stderr)
     open(d + "/rf-state", "w").write(m)
-out = {"zwave": {"ok": True, "home_id_hex": "0xD1A2B3C4", "node_count": 49, "rf": {"region": 9, "tx_power_dbm": 14.0}}}
+nodes = json.load(open(d + "/nodes")) if knob("nodes") else list(range(1, 50))
+out = {"zwave": {"ok": True, "home_id_hex": "0xD1A2B3C4", "node_count": len(nodes), "nodes": nodes, "lr_nodes": [], "rf": {"region": 9, "tx_power_dbm": 14.0}}}
+if knob("no-nodes"): del out["zwave"]["nodes"], out["zwave"]["lr_nodes"]             # a kit that sends no members
+if knob("home-other"): out["zwave"]["home_id_hex"] = "0xE1E2E3E4"                    # a stick of another network
+if knob("own-fail-after") and "--nvm-dump" not in sys.argv and "zradio-apply" in open(d + "/calls").read():
+    print("   FAIL  Z-Wave on /dev/zradio-zwave: GetSerialApiInitData: no answer", file=sys.stderr); sys.exit(1)
+if knob("own-fail") and "--nvm-dump" not in sys.argv:
+    print("   FAIL  Z-Wave on /dev/zradio-zwave: GetSerialApiInitData: no answer", file=sys.stderr); sys.exit(1)
+if "--node-info" in sys.argv:
+    info = {str(n): "d3%04x0401%02x" % (n, n % 7) for n in nodes}                    # capability … device class, by node
+    if knob("node-info"): info.update(json.load(open(d + "/node-info")))
+    out["zwave"]["node_info"] = info
 if "--nvm-dump" in sys.argv:
     import subprocess          # is the sticks lock held while the stick is read? (a free lock: flock -n gets it at once)
     free = subprocess.run(["flock", "-n", d + "/run/sticks.lock", "true"]).returncode == 0
@@ -103,12 +115,12 @@ echo "-- one sync, both networks: hello, the pause (ser2net off, both reads, ser
 pair "$T/p1"; sync "$T/p1/a" run --reason nightly
 A="$T/p1/a"; B="$T/p1/b"
 check "exit 0" eq "$RC" 0
-check "the Z-Wave order on the active: receiver off, the NVM read, receiver on" eq "$(grep -oE '^zradio-probe.py --zwave [^ ]+ (--rf-receive (on|off)|--budget [0-9]+ --nvm-dump)' "$A/calls" | sed -E 's/^zradio-probe.py --zwave [^ ]* //; s/--budget [0-9]+ //' | tr '\n' ';')" "--rf-receive off;--nvm-dump;--rf-receive on;"
+check "the Z-Wave order on the active: receiver off, the NVM read (with the nodes' protocol info), receiver on" eq "$(grep -oE '^zradio-probe.py --zwave [^ ]+ (--rf-receive (on|off)|--budget [0-9]+ --node-info --nvm-dump)' "$A/calls" | sed -E 's/^zradio-probe.py --zwave [^ ]* //; s/--budget [0-9]+ //' | tr '\n' ';')" "--rf-receive off;--node-info --nvm-dump;--rf-receive on;"
 check "zigpy's backup of the coordinator ran once" eq "$(grep -c '^zigpy radio znp .*/dev/zigbee backup ' "$A/calls")" 1
 check "ser2net: stopped before the first read, started after the last, once each" eq "$(grep -nE '^(systemctl|zradio-probe.py|zigpy)' "$A/calls" | sed -n '1p;$p' | sed 's/^[0-9]*://; s/ --.*//' | tr '\n' ';')" "systemctl stop ser2net;systemctl start ser2net;"
 check "the active serves again and its receiver is on" bash -c '[ "$(cat "$1/ser2net")" = 1 ] && [ "$(cat "$1/rf-state")" = on ]' _ "$A"
 check "ssh: the sync key, the pinned host key, bound to SELF, to root@PEER — hello then receive" bash -c '[ "$(grep -c "^ssh -F /dev/null -i $1/etc/sync.key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$1/etc/known .* -b 10.20.30.5 root@10.20.30.6 " "$1/calls")" = 2 ] && [ "$(grep -oE "(hello|receive)$" "$1/calls" | tr "\n" ";")" = "hello;receive;" ]' _ "$A"
-check "the standby wrote the set with zradio-apply --run --from <in/current>, then silenced its sticks" eq "$(grep -E '^(zradio-apply|zradio-serve)' "$B/calls" | sed "s#$B##g" | tr '\n' ';')" "zradio-apply --run --from /secrets/sync/in/current;zradio-serve down;"
+check "the standby read its own sticks' members first (the probe, zigpy's backup — never written), silenced them, then wrote the set with zradio-apply --run --from <in/current> and silenced them again" eq "$(grep -E '^(zradio-apply|zradio-serve|zradio-probe.py --zwave [^ ]+ --node-info --json|zigpy radio znp [^ ]+ backup)' "$B/calls" | sed "s#$B##g; s#/secrets/sync/in/incoming/.own/own-zb.json#OWN#; s#/secrets/sync/in/current/.base/own-zb.json#BASE#" | tr '\n' ';')" "zradio-probe.py --zwave /dev/zwave --node-info --json;zigpy radio znp /dev/zigbee backup OWN;zradio-serve down;zradio-apply --run --from /secrets/sync/in/current;zradio-serve down;zradio-probe.py --zwave /dev/zwave --node-info --json;zigpy radio znp /dev/zigbee backup BASE;zradio-serve down;"
 check "standby-dirty and applying were set while the restore ran, and are gone after it" bash -c '[ "$(cat "$1/marked-during-restore")" = yes ] && [ ! -e "$1/state/standby-dirty" ] && [ ! -e "$1/run/applying" ]' _ "$B"
 check "the Zigbee counter the standby wrote: the active's reading + 1,000,000" eq "$(cat "$B/restored-counter")" 5943413
 check "fetch.json as zradio-apply reads it: the identities and the active's RF config" bash -c '[ "$(python3 -c "import json,sys; f=json.load(open(sys.argv[1])); z=f[\"identities\"][\"zwave\"]; b=f[\"identities\"][\"zigbee\"]; print(z[\"home_id\"], z[\"nodes\"], z[\"rf_region\"], z[\"tx_power_dbm\"], b[\"ieee\"], b[\"pan_id\"], b[\"channel\"], f[\"sets\"][\"zwave\"][:5])" "$1/fetch-seen.json")" = "0xd1a2b3c4 49 9 14.0 00:12:4b:00:aa:bb:cc:dd 1a2b 25 sync-" ]' _ "$B"
@@ -134,7 +146,7 @@ check "the standby's record: zwave at the new gen, zigbee at the old one" eq "$(
 
 echo "-- the standby does not answer: nothing is read (no pause), a pending mark that costs no retry wait, exit 1"
 pair "$T/p2"; : > "$T/p2/a/ssh-down"; sync "$T/p2/a" run --reason nightly
-check "exit 1, step=hello, says nothing was read" bash -c '[ "$2" = 1 ] && grep -q "step=hello reason=nightly — the standby (10.20.30.6) did not answer: nothing was read" "$1/out"' _ "$T/p2/a" "$RC"
+check "exit 1, step=hello, why ssh failed (an exit 255 with no word: ssh-failed), says nothing was read" bash -c '[ "$2" = 1 ] && grep -q "step=hello reason=nightly link=ssh-failed — the standby (10.20.30.6) did not answer: nothing was read" "$1/out"' _ "$T/p2/a" "$RC"
 check "ser2net never stopped, no probe, no zigpy" bash -c '! grep -qE "^(systemctl|zradio-probe.py|zigpy)" "$1/calls"' _ "$T/p2/a"
 check "pending: attempts 0" eq "$(jf "$T/p2/a/state/sync-pending.json" attempts)" 0
 rm -f "$T/p2/a/ssh-down"; sync "$T/p2/a" tick
@@ -147,7 +159,7 @@ echo "MASTER x priority=1" > "$T/p3/b/run/role"; echo 0 > "$T/p3/b/ser2net"
 ( . "$T/p3/b/env.sh"; printf 'x' | SSH_ORIGINAL_COMMAND=receive bash "$TOOL" serve-ssh ) > "$T/p3/b/out" 2>&1; RC=$?
 check "receive on a VM whose last word is MASTER: REFUSED, no restore" bash -c '[ "$2" = 1 ] && grep -q "^REFUSED this VM serves" "$1/out" && ! grep -q "zradio-apply" "$1/calls"' _ "$T/p3/b" "$RC"
 ( . "$T/p3/b/env.sh"; SSH_ORIGINAL_COMMAND="cat /etc/shadow" bash "$TOOL" serve-ssh ) > "$T/p3/b/out" 2>&1; RC=$?
-check "the forced command runs hello, receive, poke or yield, nothing else" bash -c '[ "$2" = 1 ] && grep -q "REFUSED: this key runs hello, receive, poke or yield, nothing else" "$1/out"' _ "$T/p3/b" "$RC"
+check "the forced command runs hello, receive, poke, yield or raise, nothing else" bash -c '[ "$2" = 1 ] && grep -q "REFUSED: this key runs hello, receive, poke, yield or raise, nothing else" "$1/out"' _ "$T/p3/b" "$RC"
 
 echo "-- the receiver does not come back on after the read: serve-failed, ser2net stays stopped, loud; nothing sent"
 pair "$T/p4"; : > "$T/p4/a/rf-on-fail"; sync "$T/p4/a" run
@@ -194,14 +206,14 @@ A="$T/p6/a"; B="$T/p6/b"
 check "exit 1, step=apply, three tries" bash -c '[ "$2" = 1 ] && grep -q "step=apply .* tries=3 — not confirmed by the standby (last answer: FAILED gen=" "$1/out"' _ "$A" "$RC"
 check "one read only; the retry pauses 30 s and 120 s" bash -c '[ "$(grep -c "systemctl stop" "$1/calls")" = 1 ] && [ "$(grep "^sleep" "$1/calls" | tr "\n" ";")" = "sleep 30;sleep 120;" ]' _ "$A"
 check "the read set and the pending mark stay on the active (0700)" bash -c '[ -f "$1/secrets/sync/out/manifest.json" ] && [ -f "$1/secrets/sync/out/zwave-nvm.bin" ] && [ "$(stat -c %a "$1/secrets/sync/out")" = 700 ] && [ -f "$1/state/sync-pending.json" ]' _ "$A"
-check "the standby: after each failed write its sticks are silenced (zradio-serve down): a coordinator that the write left on the air must not stay there" bash -c '[ "$(grep -c "^zradio-serve down" "$1/calls")" = 3 ] && grep -q "result=failed gen=.* step=restore .*the sticks were silenced" "$1/journal"' _ "$B"
+check "the standby: after each failed write its sticks are silenced (zradio-serve down): a coordinator that the write left on the air must not stay there" bash -c '[ "$(grep -A1 "^zradio-apply" "$1/calls" | grep -c "^zradio-serve down")" = 3 ] && grep -q "result=failed gen=.* step=restore .*the sticks were silenced" "$1/journal"' _ "$B"
 check "the standby: standby-dirty stays, applying is gone, the set is kept, the journal names the FAIL line" bash -c '[ -e "$1/state/standby-dirty" ] && [ ! -e "$1/run/applying" ] && [ -f "$1/secrets/sync/in/current/zwave-nvm.bin" ] && grep -q "event=sync-apply result=failed gen=.* step=restore rc=1 — FAIL  after the converting pass" "$1/journal"' _ "$B"
 sync "$B" hello
 check "hello says dirty=yes" has "$B/out" "dirty=yes"
 sync "$A" tick
 check "tick on the active minutes later: the next try waits its turn (no read, no send)" bash -c 'grep -q "the next try waits its turn" "$1/out" && [ "$(grep -c "receive$" "$1/calls")" = 3 ]' _ "$A"
 rm -f "$B/restore-fail"; : > "$B/calls"; sync "$B" tick
-check "tick on the standby: the kept set is written again, dirty cleared, sticks silenced" bash -c '[ "$2" = 0 ] && grep -q "^SYNCED gen=" "$1/out" && [ ! -e "$1/state/standby-dirty" ] && [ "$(grep -cE "^(zradio-apply --run --from|zradio-serve down)" "$1/calls")" = 2 ]' _ "$B" "$RC"
+check "tick on the standby: the kept set is written again, dirty cleared, sticks silenced (after the write, and after the baseline read)" bash -c '[ "$2" = 0 ] && grep -q "^SYNCED gen=" "$1/out" && [ ! -e "$1/state/standby-dirty" ] && [ "$(grep -cE "^(zradio-apply --run --from|zradio-serve down)" "$1/calls")" = 3 ]' _ "$B" "$RC"      # (the write, its silencing, and the baseline read's)
 : > "$B/restore-fail"; : > "$B/state/standby-dirty"; sync "$B" tick
 check "a set written to the end keeps no image: reapply has nothing to write, says so" bash -c 'grep -q "REFUSED BAD no zwave-nvm.bin" "$1/out"' _ "$B"
 rm -f "$B/restore-fail"; touch -d '20 minutes ago' "$A/state/sync-pending.json"; : > "$A/calls"; sync "$A" tick
@@ -237,14 +249,14 @@ echo "-- --rehearse: a VM that does not serve reads its own sticks and leaves th
 vm "$T/pc" radio2 10.20.30.6 10.20.30.5 "$T/pc" BACKUP 0; echo 'export ZRADIO_SYNC_PEER=10.20.30.6' >> "$T/pc/env.sh"; sync "$T/pc" run --rehearse
 check "exit 0 against itself (ZRADIO_SYNC_PEER = SELF)" eq "$RC" 0
 check "ser2net never touched; the receiver calls: off, the read, off again — never on" bash -c '! grep -q "^systemctl \(stop\|start\)" "$1/calls" && ! grep -q -- "--rf-receive on" "$1/calls" && [ "$(grep -c -- "--rf-receive off" "$1/calls")" = 2 ] && [ "$(cat "$1/rf-state")" = off ]' _ "$T/pc"
-check "read, sent to itself, written, silenced" eq "$(grep -oE '^(zigpy radio znp [^ ]+ backup|zradio-apply --run|zradio-serve down)' "$T/pc/calls" | sed "s#$T/pc##" | tr '\n' ';')" "zigpy radio znp /dev/zigbee backup;zradio-apply --run;zradio-serve down;"
+check "read, sent to itself, written, silenced; then the baseline read, silenced again" eq "$(grep -oE '^(zigpy radio znp [^ ]+ backup|zradio-apply --run|zradio-serve down)' "$T/pc/calls" | sed "s#$T/pc##" | tr '\n' ';')" "zigpy radio znp /dev/zigbee backup;zigpy radio znp /dev/zigbee backup;zradio-serve down;zradio-apply --run;zradio-serve down;zigpy radio znp /dev/zigbee backup;zradio-serve down;"
 pair "$T/pd"; sync "$T/pd/a" run --rehearse
 check "--rehearse on the active: REFUSED, nothing called" bash -c '[ "$2" = 1 ] && grep -q "^REFUSED: --rehearse on a VM that serves" "$1/out" && [ ! -s "$1/calls" ]' _ "$T/pd/a" "$RC"
 
 echo "-- keys and trust"
 pair "$T/pk"; A="$T/pk/a"; B="$T/pk/b"; rm -f "$A/etc/sync.key"
 sync "$A" keys; KA=$(sed -n 's/^SYNCKEY //p' "$A/out"); HA=$(sed -n 's/^HOSTKEY //p' "$A/out")
-check "keys: an ed25519 key made 0600, the two PUBLIC keys printed as two words each, nothing else" bash -c '[ "$(stat -c %a "$1/etc/sync.key")" = 600 ] && [[ "$2" =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+$ ]] && [[ "$3" =~ ^ssh-ed25519\ AAAAC3NzaC1lZDI1NTE5AAAAIFakeHostKey ]] && [ "$(wc -l < "$1/out")" = 2 ] && ! grep -q PRIVATE "$1/out"' _ "$A" "$KA" "$HA"
+check "keys: an ed25519 key made 0600, the two PUBLIC keys printed as two words each, SELF and PEER; nothing else" bash -c '[ "$(stat -c %a "$1/etc/sync.key")" = 600 ] && [[ "$2" =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+$ ]] && [[ "$3" =~ ^ssh-ed25519\ AAAAC3NzaC1lZDI1NTE5AAAAIFakeHostKey ]] && [ "$(wc -l < "$1/out")" = 4 ] && grep -q "^SELF 10.20.30.5$" "$1/out" && grep -q "^PEER 10.20.30.6$" "$1/out" && ! grep -q PRIVATE "$1/out"' _ "$A" "$KA" "$HA"
 cp "$A/etc/sync.key" "$T/pk/key1"; sync "$A" keys
 check "keys again: the same key, not a new one" bash -c 'cmp -s "$1/etc/sync.key" "$2" && [ "$(sed -n "s/^SYNCKEY //p" "$1/out")" = "$3" ]' _ "$A" "$T/pk/key1" "$KA"
 echo "ssh-ed25519 AAAAOTHERKEY someone@laptop" > "$B/root.ssh/authorized_keys"
@@ -457,7 +469,7 @@ pair "$T/k6"; A="$T/k6/a"; B="$T/k6/b"; sync "$A" run; echo "term=7 used=yes" > 
 check "…observe mode (the default): a term that differs costs no extra sync" bash -c '! grep -q "^systemctl stop ser2net" "$1/calls"' _ "$A"
 
 pair "$T/k7"; A="$T/k7/a"; sync "$A" run
-check "the probe's own budget for the NVM read is shorter than the time after which it would be killed: it ends by itself, closes the NVM and says why" bash -c 'b=$(grep -oE -- "--budget [0-9]+ --nvm-dump" "$1/calls" | grep -oE "[0-9]+") && [ -n "$b" ] && [ "$b" -lt 90 ]' _ "$A"
+check "the probe's own budget for the NVM read is shorter than the time after which it would be killed: it ends by itself, closes the NVM and says why" bash -c 'b=$(grep -oE -- "--budget [0-9]+ --node-info --nvm-dump" "$1/calls" | grep -oE "[0-9]+") && [ -n "$b" ] && [ "$b" -lt 90 ]' _ "$A"
 
 echo "-- one sync at a time, and the callers can tell"
 pair "$T/q1"; A="$T/q1/a"; mkdir -p "$A/run"; flock "$A/run/sync-out.lock" sleep 3 & LP=$!; command -p sleep 0.5; sync "$A" run; wait $LP 2>/dev/null
@@ -486,4 +498,92 @@ pair "$T/z1"; A="$T/z1/a"; fake "$A/bin" ip "echo '2: eth0    inet 10.20.30.5/24
 check "ser2net is active and no interface holds the floating address: zradio-serve hush is called first (it stops such a VM)" eq "$(head -1 "$A/calls")" "zradio-serve hush"
 pair "$T/z2"; A="$T/z2/a"; sync "$A" tick
 check "…the address is here: no hush on a VM that serves" bash -c '! grep -q "^zradio-serve hush" "$1/calls"' _ "$A"
+
+echo "-- THE NEWER COPY: the standby's own members against the set's; a change it saw that the active never got"
+nodes_except() { python3 -c 'import json,sys; ex={int(x) for x in sys.argv[1].split(",") if x}; add=[int(x) for x in sys.argv[2].split(",") if x]; print(json.dumps([n for n in range(1,50) if n not in ex] + add))' "$1" "$2"; }
+pair "$T/n1"; A="$T/n1/a"; B="$T/n1/b"; nodes_except "" 50 > "$B/nodes"; sync "$A" run --reason nightly
+check "the standby holds a Z-Wave node the active lacks (one added there while apart): it refuses — nothing written over its sticks" bash -c '! grep -q "^zradio-apply --run --from .*/in/current" "$1/calls" && grep -q "event=sync-apply result=refused gen=.* these sticks hold what the set lacks.*extra=1 lacks=0 extra_ids=zwave:50/" "$1/journal"' _ "$B"
+check "…the active: the newer copy has everything this one has, and this one changed nothing: handover — the standby's counter raised above this one's reading, then zradio-switch --run --no-sync" bash -c '[ "$2" = 0 ] && grep -q "^ssh .*raise 4943413$" "$1/calls" && grep -q "^zradio-switch --run --no-sync$" "$1/calls" && grep -q "event=sync result=handover .*the standby.s copy is the newer one and has everything" "$1/journal" && grep -q "event=sync result=handover .*the radios are with the peer now" "$1/journal"' _ "$A" "$RC"
+check "…the raise ran on the standby (its own backup, the counter above 4943413, written Zigbee-only), and nothing else was written there" bash -c 'grep -q "^zradio-apply --run --only zigbee --from .*/in/raise" "$1/calls" && [ "$(cat "$1/restored-counter")" = 5943413 ] && [ "$(grep -c "^zradio-apply" "$1/calls")" = 1 ]' _ "$B"
+check "…the active keeps no read set and no pending mark (the new active syncs it next)" bash -c '[ ! -e "$1/secrets/sync/out" ] && [ ! -e "$1/state/sync-pending.json" ]' _ "$A"
+check "the network key is in no output, journal, record or call on either side" bash -c 'nokey() { ! grep -rqs "$2" "$1/out" "$1/journal" "$1/state" "$1/calls"; }; nokey "$1" "$3" && nokey "$2" "$3"' _ "$A" "$B" "$NETKEY"
+
+pair "$T/n2"; A="$T/n2/a"; B="$T/n2/b"; touch -d '2 hours ago' "$B/state/unsynced-change"; sync "$A" run
+check "the standby kept a change it saw as the active (unsynced-change), members equal: REFUSED newer change=yes, and the handover follows" bash -c '[ "$3" = 0 ] && grep -q "REFUSED newer change=yes since=20[0-9-]*T[0-9:]*Z extra=0 lacks=0" "$1/journal" && grep -q "^zradio-switch --run --no-sync$" "$1/calls" && ! grep -q "^zradio-apply --run --from .*/in/current" "$2/calls"' _ "$A" "$B" "$RC"
+
+pair "$T/n3"; A="$T/n3/a"; B="$T/n3/b"; nodes_except 49 50 > "$B/nodes"; sync "$A" run --reason nightly
+check "the standby holds a node the active lacks AND lacks one the active holds: both changed while apart — CONFLICT: exit 1, nothing synced, nobody switched, no raise" bash -c '[ "$3" = 1 ] && grep -q "event=sync result=conflict .*both copies changed while apart (the standby: change=no since=- extra=1 lacks=1; this VM: changed=no)" "$1/journal" && grep -q "event=sync result=note .*conflict members: extra_ids=zwave:50/[0-9a-f]* lacks_ids=zwave:49/[0-9a-f]* (all of it: .*sync-conflict.json" "$1/journal" && ! grep -qE "zradio-switch|raise" "$1/calls" && ! grep -q "^zradio-apply" "$2/calls" && grep -q "lacks_ids=zwave:49/" "$1/state/sync-conflict.json"' _ "$A" "$B" "$RC"
+check "…it says how a person decides: drop-mine on the VM whose copy goes (on the active: switch first)" bash -c 'grep -q "result=conflict .*a person decides. To keep THIS VM.s copy: zradio-sync drop-mine on 10.20.30.6. To keep the standby.s: zradio-switch --run --no-sync here, then zradio-sync drop-mine here$" "$1/journal"' _ "$A"
+: > "$A/calls"; sync "$A" run --reason nightly
+check "…the next nightly: no read, no pause — waiting for a person, said on stdout (the loud line again only every 6 h)" bash -c '[ "$2" = 1 ] && grep -q "waiting for a person; nothing read" "$1/out" && ! grep -q "^systemctl stop" "$1/calls" && [ "$(grep -c "result=conflict" "$1/journal")" = 1 ]' _ "$A" "$RC"
+touch -d '7 hours ago' "$A/state/sync-conflict.json"; sync "$A" tick
+check "…6 h later, the tick says it again (loud), still no read" bash -c '[ "$(grep -c "result=conflict" "$1/journal")" = 2 ] && grep -q "still waiting for a person" "$1/journal" && ! grep -q "^systemctl stop" "$1/calls"' _ "$A"
+sync "$B" drop-mine
+check "drop-mine on the standby: its marks go, its hello says accept=yes" bash -c '[ "$2" = 0 ] && [ ! -e "$1/state/unsynced-change" ] && ( . "$1/env.sh"; bash "'"$TOOL"'" hello ) | grep -q " accept=yes"' _ "$B" "$RC"
+sync "$A" tick
+check "…the active's tick sees accept=yes: one sync, written over the standby's copy without the check (said), the conflict record gone" bash -c '[ "$3" = 0 ] && grep -q "^zradio-apply --run --from .*/in/current" "$2/calls" && grep -q "own copy was given up (zradio-sync drop-mine): the set is written over it" "$2/journal" && [ ! -e "$1/state/sync-conflict.json" ] && [ ! -e "$2/state/accept-next" ]' _ "$A" "$B" "$RC"
+sync "$A" drop-mine
+check "drop-mine on the active: REFUSED (hand the radios over first)" bash -c '[ "$2" = 1 ] && grep -q "^REFUSED this VM serves: hand the radios over first" "$1/out" && [ ! -e "$1/state/accept-next" ]' _ "$A" "$RC"
+
+pair "$T/n4"; A="$T/n4/a"; B="$T/n4/b"; touch "$A/state/change-seen"; nodes_except "" 50 > "$B/nodes"; sync "$A" run --reason device-change
+check "a change on each side (the active's change-seen, a node only the standby holds): conflict, not a handover" bash -c '[ "$2" = 1 ] && grep -q "result=conflict .*this VM: changed=yes since 20[0-9-]*T" "$1/journal" && ! grep -q "zradio-switch" "$1/calls"' _ "$A" "$RC"
+
+pair "$T/n5"; A="$T/n5/a"; B="$T/n5/b"; echo '{"50": "d3ffff040103"}' > "$B/node-info"; nodes_except "" 50 > "$A/nodes"; nodes_except "" 50 > "$B/nodes"; sync "$A" run
+check "the same node id held by two different devices (other protocol info): two members — extra 1 AND lacks 1, a conflict" bash -c '[ "$2" = 1 ] && grep -q "result=conflict .*extra=1 lacks=1;" "$1/journal" && grep -q "conflict members: extra_ids=zwave:50/d3ffff040103 lacks_ids=zwave:50/d30032040101 " "$1/journal"' _ "$A" "$RC"
+
+pair "$T/n5b"; A="$T/n5b/a"; B="$T/n5b/b"; echo '{"50": ""}' > "$B/node-info"; nodes_except "" 50 > "$A/nodes"; nodes_except "" 50 > "$B/nodes"; sync "$A" run
+check "a node whose protocol info one side could not read is compared by its id alone: equal sets, written" bash -c '[ "$3" = 0 ] && grep -q "^zradio-apply --run --from .*/in/current" "$2/calls"' _ "$A" "$B" "$RC"
+pair "$T/n6"; A="$T/n6/a"; B="$T/n6/b"; echo '[{"ieee_address": "00:15:8d:00:01:02:03:04"}, {"ieee_address": "00158d0001020305"}]' > "$B/zb-devices"; echo '[{"ieee_address": "00:15:8d:00:01:02:03:04"}]' > "$A/zb-devices"; sync "$A" run
+check "Zigbee: the standby knows a device the active's coordinator does not: newer, and the handover follows" bash -c '[ "$2" = 0 ] && grep -q "REFUSED newer change=no since=- extra=1 lacks=0 extra_ids=zigbee:00:15:8d:00:01:02:03:05" "$1/journal" && grep -q "^zradio-switch --run --no-sync$" "$1/calls"' _ "$A" "$RC"
+
+pair "$T/n7"; A="$T/n7/a"; B="$T/n7/b"; nodes_except "" 50 > "$B/nodes"; echo zwave > "$B/state/standby-dirty"; sync "$A" run
+check "a standby-dirty standby is in doubt: no check, it is written (its extra node too)" bash -c '[ "$3" = 0 ] && grep -q "^zradio-apply --run --from .*/in/current" "$2/calls" && ! grep -q "zradio-switch" "$1/calls"' _ "$A" "$B" "$RC"
+
+pair "$T/n8"; A="$T/n8/a"; B="$T/n8/b"; : > "$A/no-nodes"; : > "$B/zb-devices"; echo '[]' > "$B/zb-devices"; nodes_except "" 50 > "$B/nodes"; sync "$A" run
+check "a set that carries no Z-Wave members (an older kit's active): only the change mark counts — written" bash -c '[ "$3" = 0 ] && grep -q "^zradio-apply --run --from .*/in/current" "$2/calls"' _ "$A" "$B" "$RC"
+
+pair "$T/n9"; A="$T/n9/a"; B="$T/n9/b"; nodes_except "" 50 > "$B/nodes"; : > "$B/restore-fail"; sync "$A" run
+check "the standby's counter raise fails: no handover (devices would ignore its coordinator), loud, exit 1, the active keeps serving" bash -c '[ "$2" = 1 ] && grep -q "result=loud step=handover-raise .*could not be raised above 4943413" "$1/journal" && ! grep -q "zradio-switch" "$1/calls" && [ "$(cat "$1/ser2net")" = 1 ]' _ "$A" "$RC"
+
+pair "$T/n10"; A="$T/n10/a"; B="$T/n10/b"; touch -d '1 day ago' "$A/state/unsynced-change"; sync "$A" run
+check "a sync FROM a VM that kept an unsynced change from an earlier turn: written, and the mark is settled (said)" bash -c '[ "$2" = 0 ] && [ ! -e "$1/state/unsynced-change" ] && grep -q "the change this VM kept from an earlier turn is on the standby now" "$1/journal"' _ "$A" "$RC"
+
+pair "$T/n11"; A="$T/n11/a"; B="$T/n11/b"; : > "$B/own-fail"; sync "$A" run
+check "the standby cannot read its own Z-Wave stick for the check: REFUSED unchecked zwave — not written over (it may hold what the set lacks); the active keeps the set, tick tries again, nobody switched" bash -c '[ "$3" = 1 ] && grep -q "event=sync-apply result=refused .*own sticks could not be read for the newer-copy check (zwave)" "$2/journal" && ! grep -q "^zradio-apply" "$2/calls" && grep -q "result=failed step=apply .*last answer: REFUSED unchecked zwave" "$1/journal" && [ -f "$1/secrets/sync/out/manifest.json" ] && ! grep -q "zradio-switch" "$1/calls"' _ "$A" "$B" "$RC"
+pair "$T/n12"; A="$T/n12/a"; B="$T/n12/b"; : > "$B/zb-fail"; sync "$A" run
+check "…its Zigbee stick (zigpy's backup fails): REFUSED unchecked zigbee" bash -c '[ "$2" = 1 ] && grep -q "last answer: REFUSED unchecked zigbee" "$1/journal"' _ "$A" "$RC"
+sync "$B" drop-mine; sync "$A" run --reason manual
+check "…a person gives that copy up (drop-mine): written without the check" bash -c '[ "$3" = 0 ] && grep -q "^zradio-apply --run --from .*/in/current" "$2/calls"' _ "$A" "$B" "$RC"
+pair "$T/n13"; A="$T/n13/a"; B="$T/n13/b"; : > "$B/home-other"; nodes_except "" 50 > "$B/nodes"; sync "$A" run
+check "a standby stick of ANOTHER Z-Wave network (another home ID, a rebuilt standby): no copy of this one — no members compared, written" bash -c '[ "$3" = 0 ] && grep -q "^zradio-apply --run --from .*/in/current" "$2/calls" && ! grep -q "zradio-switch" "$1/calls"' _ "$A" "$B" "$RC"
+
+echo "-- the baseline: what the standby's sticks held right after its last write; a device the active removed since is not the standby's own"
+pair "$T/b1"; A="$T/b1/a"; B="$T/b1/b"; sync "$A" run
+check "after a write, the standby reads its sticks again and keeps their members (from its own read)" bash -c 'python3 -c "import json,sys; b=json.load(open(sys.argv[1])); assert b[\"zwave\"][\"from\"]==\"own\" and b[\"zwave\"][\"nodes\"]==list(range(1,50)) and b[\"zwave\"][\"info\"][\"7\"] and b[\"zigbee\"][\"from\"]==\"own\" and len(b[\"zigbee\"][\"devices\"])>=0 and b[\"gen\"]" "$1/state/members-baseline.json"' _ "$B"
+pair "$T/b2"; A="$T/b2/a"; B="$T/b2/b"; nodes_except "" 50 > "$B/nodes"; nodes_except "" "" > "$A/nodes"; touch "$A/state/change-seen"
+python3 -c 'import json,sys; json.dump({"gen": "x", "zwave": {"from": "own", "nodes": list(range(1,51)), "info": {}}}, open(sys.argv[1], "w"))' "$B/state/members-baseline.json"
+sync "$A" run --reason device-change
+check "a device REMOVED on the active (the standby still holds node 50, which its last write gave it): no refusal, no conflict — written" bash -c '[ "$3" = 0 ] && grep -q "^zradio-apply --run --from .*/in/current" "$2/calls" && ! grep -q "result=conflict" "$1/journal" && ! grep -q "REFUSED" "$2/journal"' _ "$A" "$B" "$RC"
+pair "$T/b3"; A="$T/b3/a"; B="$T/b3/b"; nodes_except "" 50,51 > "$B/nodes"
+python3 -c 'import json,sys; json.dump({"gen": "x", "zwave": {"from": "own", "nodes": list(range(1,51)), "info": {}}}, open(sys.argv[1], "w"))' "$B/state/members-baseline.json"
+sync "$A" run
+check "…one the standby gained after that write (node 51) is its own: refused, and only 51 named" bash -c 'grep -q "REFUSED newer change=no since=- extra=1 lacks=0 extra_ids=zwave:51/" "$1/journal"' _ "$A"
+pair "$T/b4"; A="$T/b4/a"; B="$T/b4/b"; : > "$B/own-fail-after"; sync "$A" run
+check "the read after the write fails: the baseline is the set's members (said so in it), the sync still SYNCED" bash -c '[ "$2" = 0 ] && python3 -c "import json,sys; b=json.load(open(sys.argv[1])); assert b[\"zwave\"][\"from\"]==\"set\" and b[\"zwave\"][\"nodes\"]==list(range(1,50))" "$1/state/members-baseline.json"' _ "$B" "$RC"
+pair "$T/b5"; A="$T/b5/a"; B="$T/b5/b"; echo '[{"ieee_address": "00:15:8d:00:01:02:03:04"}, {"ieee_address": "00158d0001020305"}]' > "$B/zb-devices"; echo '[{"ieee_address": "00:15:8d:00:01:02:03:04"}]' > "$A/zb-devices"
+python3 -c 'import json,sys; json.dump({"gen": "x", "zigbee": {"from": "own", "devices": ["00:15:8d:00:01:02:03:04", "00:15:8d:00:01:02:03:05"]}}, open(sys.argv[1], "w"))' "$B/state/members-baseline.json"
+sync "$A" run
+check "Zigbee: a device the active's coordinator dropped since the last write is not the standby's own: written" bash -c '[ "$3" = 0 ] && grep -q "^zradio-apply --run --from .*/in/current" "$2/calls" && ! grep -q "zradio-switch" "$1/calls"' _ "$A" "$B" "$RC"
+
+echo "-- why the link failed: a host key that changed is named, and the node's helper can ask"
+pair "$T/k1"; A="$T/k1/a"; : > "$A/ssh-hostkey"; sync "$A" run --reason nightly
+check "hello fails on a changed host key: step=hello link=host-key-changed (ssh's own line), and what to do" bash -c '[ "$2" = 1 ] && grep -q "step=hello reason=nightly link=host-key-changed (ssh: Host key verification failed.) — the standby (10.20.30.6) did not answer" "$1/journal" && grep -q "the node.s helper pins it again within 5 min" "$1/journal"' _ "$A" "$RC"
+sync "$A" link-status
+check "link-status: LINK host-key-changed, the peer, the key pinned for it" bash -c '[ "$(head -1 "$1/out")" = "LINK host-key-changed peer=10.20.30.6 pinned=ssh-ed25519_AAAA" ]' _ "$A"
+sync "$A" peer-hello
+check "peer-hello: exit 255, says why on stderr" bash -c '[ "$2" = 255 ] && grep -q "zradio-sync: the peer did not answer: link=host-key-changed (ssh: Host key verification failed.)" "$1/out"' _ "$A" "$RC"
+rm -f "$A/ssh-hostkey"; sync "$A" link-status
+check "link-status when it works: LINK ok" eq "$(head -1 "$A/out")" "LINK ok peer=10.20.30.6"
+sync "$A" tick; : > "$A/ssh-hostkey"; echo '{"gen": "x", "since_utc": "2026-12-04T12:30:00Z", "attempts": 0}' > "$A/state/sync-pending.json"; sync "$A" tick
+check "the tick's waiting line names the cause too" bash -c 'grep -q "result=waiting the standby (10.20.30.6) does not answer and a sync is pending since 2026-12-04T12:30:00Z link=host-key-changed" "$1/journal"' _ "$A"
 finish

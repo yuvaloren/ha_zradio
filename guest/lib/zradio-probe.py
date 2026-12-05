@@ -10,11 +10,14 @@ TI Z-Stack coordinator (ZNP, the Monitor and Test API). A few single-purpose wri
     --rf-receive off|on   Z-Wave SetRFReceiveMode: the receiver off silences a standby's stick (zradio-serve, -sync, -apply)
     --zigbee-reset        ZNP SYS_RESET_REQ: the coordinator leaves the air until a host starts it (zradio-serve)
     --nvm-dump FILE       Z-Wave NVM read (Open/Read/Close), 0600 (zradio-sync's read; no write)
+  one more read:
+    --node-info           Z-Wave GetNodeProtocolInfo of every node: what the controller keeps of each from its
+                          inclusion (zradio-sync: which copy of a network holds what the other lacks)
   for a person, run by no tool of the kit:
     --wipe --zwave TTY --zigbee TTY --expect-zwave-home-id N --expect-zigbee-ieee EUI64 --expect-zigbee-extpan EUI64
 
 Who runs it: zradio-detect (the plain reads: which stick is what), zradio-serve (--rf-receive, --zigbee-reset, the plain
-Zigbee read), zradio-sync (--rf-receive, --nvm-dump) and zradio-apply (--rf-receive, --soft-reset, the plain Z-Wave
+Zigbee read), zradio-sync (--rf-receive, --nvm-dump, --node-info) and zradio-apply (--rf-receive, --soft-reset, the plain Z-Wave
 read). --wipe and its --expect-* flags are for a person: the hand tool that blanks a retired stick, or the standby's
 stick of a "served only" family (docs/DESIGN.md).
 
@@ -109,6 +112,9 @@ ZW_SETUP_GET_POWERLEVEL16 = 0x13   # SerialAPISetupCommand.GetPowerlevel16Bit �
 ZW_SETUP_GET_RF_REGION = 0x20      # SerialAPISetupCommand.GetRFRegion  → [sub, region]  (9 = USA Long Range)
 # the GETs only: SetRFRegion 0x40 / SetPowerlevel 0x04 are never sent
 ZW_SETUP_GETS = {ZW_SETUP_GET_SUPPORTED, ZW_SETUP_GET_POWERLEVEL, ZW_SETUP_GET_POWERLEVEL16, ZW_SETUP_GET_RF_REGION}
+ZW_GET_NODE_PROTOCOL_INFO = 0x41   # FunctionType.GetNodeProtocolInfo: REQUEST [node id, 1 or 2 bytes] → RESPONSE [capabilities,
+                                   # security, reserved, basic, generic, specific device class] — all zero for a node the
+                                   # controller does not know (GetNodeProtocolInfoMessages.ts) [H: not yet asked of a stick]
 ZW_GET_LR_NODES = 0xDA             # FunctionType.GetLongRangeNodes: REQUEST [segment] → RESPONSE [more nodes 0|1, segment, mask
                                    # length, mask…]; bit 0 of segment n = node 256 + 128 n (GetLongRangeNodesMessages.ts). The
                                    # firmware answers one mask of all its nodes in segment 0 and "no more" (cmds_management.c)
@@ -128,7 +134,7 @@ ZW_NVM_CHUNK, ZW_NVM_FALLBACK_CHUNK = 0xFF, 48   # backupNVMRaw700: the first re
 ZW_NVM_CLOSE_S = 3.0               # the Close's own time, whatever is left of the budget (under the 5 s zradio-sync's
                                    # `timeout -k 5` gives between its SIGTERM and its SIGKILL)
 ZW_READ_ONLY = {ZW_GET_INIT_DATA, ZW_GET_CAPABILITIES, ZW_GET_PROTOCOL_VERSION, ZW_GET_CONTROLLER_VERSION, ZW_GET_CONTROLLER_ID,
-                ZW_GET_LR_NODES, ZW_SERIAL_API_SETUP, ZW_NVM_OPS, ZW_NVM_OPS_EXT}
+                ZW_GET_LR_NODES, ZW_GET_NODE_PROTOCOL_INFO, ZW_SERIAL_API_SETUP, ZW_NVM_OPS, ZW_NVM_OPS_EXT}
 # of these, the functions that carry a sub-command, and the sub-commands that are reads (request() refuses the others)
 ZW_READ_SUBS = {ZW_SERIAL_API_SETUP: ZW_SETUP_GETS, ZW_NVM_OPS: ZW_NVM_READS, ZW_NVM_OPS_EXT: ZW_NVM_READS}
 ZW_SOFT_RESET = 0x08               # FunctionType.SoftReset: the controller restarts and reloads its NVM (what activates a
@@ -309,6 +315,7 @@ class ZWave:
         self.allow_wipe = allow_wipe          # True only with --wipe: the one write (HardReset) is sent only then
         self.allow_soft_reset = False         # True only with --soft-reset (read_only sets it): SoftReset (0x08) before the reads
         self.allow_rf_mode = False            # True only with --rf-receive: SetRFReceiveMode (0x10) before the reads
+        self.want_node_info = False           # --node-info: GetNodeProtocolInfo of every node, after the node lists (a read)
         self.settled = False                  # settle() done once per session (the stick's own start-up frames answered)
         self.funcs = None                     # the functions the stick lists (GetSerialApiCapabilities), once probe() read them
         self.buf = bytearray()
@@ -683,6 +690,34 @@ class ZWave:
                 break
         return sorted({n for n in nodes if n <= ZW_LR_MAX_NODE})   # "the controller may report bits outside the valid range"
 
+    def node_info(self, nodes: list, bits16: bool) -> tuple:
+        """GetNodeProtocolInfo of each node: the six bytes the controller keeps of it from its inclusion (capabilities,
+        security, reserved, basic / generic / specific device class), as hex. Two copies of one network say the same
+        of each node; a node id that another device took while they were apart does not. All zeros = the controller
+        knows no such node. -> ({id: hex}, [ids not read])"""
+        info: dict = {}
+        missing: list = []
+        if self.funcs is not None and ZW_GET_NODE_PROTOCOL_INFO not in self.funcs:
+            self.notes.append("GetNodeProtocolInfo: not in the controller's function list — the nodes' protocol info is not known")
+            return info, list(nodes)
+        for n in nodes:
+            if self.budget.spent() or (n > 0xFF and not bits16):   # (a Long Range id needs the 16-bit node ID mode)
+                missing.append(n)
+                continue
+            try:
+                pl = self.request(ZW_GET_NODE_PROTOCOL_INFO, "GetNodeProtocolInfo", n.to_bytes(2 if bits16 else 1, "big"))
+            except ProbeError as e:
+                self.notes.append(f"GetNodeProtocolInfo of node {n}: {e}")
+                missing.append(n)
+                continue
+            if len(pl) < 6 or not any(pl[:6]):
+                missing.append(n)
+                continue
+            info[str(n)] = pl[:6].hex()
+        if missing:
+            self.notes.append(f"GetNodeProtocolInfo: no answer for {len(missing)} node(s) {missing[:12]}{' …' if len(missing) > 12 else ''}")
+        return info, missing
+
     def probe(self) -> dict:
         out: dict = {"protocol": "Z-Wave Serial API"}
         if not self.settled:
@@ -754,6 +789,10 @@ class ZWave:
             except ProbeError as e:
                 self.notes.append(f"GetLongRangeNodes: {e} — the Long Range nodes are not known: this stick is not called blank")
         out["lr_node_count"] = len(out["lr_nodes"] or [])
+        if self.want_node_info:
+            out["node_info"], miss = self.node_info(out["nodes"] + (out["lr_nodes"] or []), out["node_id_bits"] == 16)
+            if miss:
+                out["node_info_missing"] = miss
         own = out["own_node_id"]
         out["verdict"] = "live" if out["nodes"] != [own] or out["lr_nodes"] else "unknown" if out["lr_nodes"] is None else "blank"
         # the RF config (for the check after a restore): SerialAPISetup GET sub-commands only — read-only,
@@ -1099,6 +1138,8 @@ def run(kind: str, spec: str, args) -> dict:
     try:
         link = Link(spec)
         proto = (ZWave if kind == "zwave" else ZNP)(link, args.timeout, budget)
+        if kind == "zwave":
+            proto.want_node_info = bool(getattr(args, "node_info", False))
         if kind == "zwave" and args.soft_reset:        # --soft-reset: the restart first, then the reads
             proto.allow_soft_reset = True
             res["soft_reset"] = proto.soft_reset(args.reset_timeout or 5.0)
@@ -1163,6 +1204,9 @@ def human(kind: str, r: dict) -> list[str]:
                  f" {'Long Range nodes not known' if r['lr_nodes'] is None else '%d Long Range node(s)' % r['lr_node_count']},"
                  f" {r['role']}{' SIS' if r['sis'] else ''}, SDK {r.get('sdk', '?')} ({r.get('sdk_source', 'unknown')}){ident}"
                  f"{rf_text(r.get('rf') or {})} → {r['verdict'].upper()}"]
+        if "node_info" in r:
+            lines.append(f"   NOTE  {tag}: protocol info of {len(r['node_info'])} node(s) read"
+                         + (f", {len(r['node_info_missing'])} not" if r.get("node_info_missing") else ""))
         if nd:
             lines.append(f"   NOTE  {tag}: NVM dumped to {nd['file']}: {nd['bytes']} of {nd['size']} bytes "
                          f"({'32' if nd['ext'] else '16'}-bit ops), sha256 {nd['sha256'][:16]}…")
@@ -1402,6 +1446,8 @@ def main(argv=None) -> int:
                    "normal read-only probe (device_state says whether it stayed quiet)")
     p.add_argument("--nvm-dump", metavar="FILE", default=None, help="--zwave: after the probe, read the controller's NVM "
                    "(Open/Read/Close, as zwave-js backs it up; no RF toggle: for an idle stick) into FILE (0600) — its size and sha256 in the result")
+    p.add_argument("--node-info", action="store_true", help="--zwave: GetNodeProtocolInfo (0x41, a read) of every node "
+                   "after the node lists — node_info {id: the six bytes the controller keeps of it, hex} in the result")
     p.add_argument("--expect-zwave-home-id", type=lambda v: int(v, 0), default=None, metavar="N",
                    help="--wipe: the network's Z-Wave home ID (decimal or 0x…): a controller with it is the stale copy")
     p.add_argument("--expect-zigbee-ieee", type=ieee_arg, default=None, metavar="EUI64",
@@ -1434,6 +1480,8 @@ def main(argv=None) -> int:
         p.error("--zigbee-reset goes with --zigbee (and not with --wipe)")
     if args.nvm_dump and (args.wipe or not args.zwave):
         p.error("--nvm-dump goes with --zwave (and not with --wipe)")
+    if args.node_info and (args.wipe or not args.zwave):
+        p.error("--node-info goes with --zwave (and not with --wipe)")
     if args.wipe:
         if args.zwave and args.expect_zwave_home_id is None:
             p.error("--wipe --zwave needs --expect-zwave-home-id (the network's home ID: what the stale copy holds)")

@@ -153,7 +153,7 @@ check "a USB mapping the kit did not make (--usb-mapping): left as it is, and sa
 
 echo "-- the hookscript's helper on a VM that runs already (a VM that starts gets it from its post-start)"
 pair "$T/v1"; zvm "$T/v1" --stick-power 1-3:2 --stick-power 2-4:2
-check "report with stick power: it would start the helper" bash -c 'grep -q "WOULD start attic1.s helper on nodea (zradio-heal-109.service): it switches the sticks. power off and on when attic1 asks, 3 times a day at most" "$1/out" && ! grep -q "^systemd-run" "$1/calls"' _ "$T/v1"
+check "report with stick power: it would start the helper" bash -c 'grep -q "WOULD start attic1.s helper on nodea (zradio-heal-109.service): it re-pairs attic1.s sync link when the peer.s host key changed, and switches the sticks. power off and on when attic1 asks, 3 times a day at most" "$1/out" && ! grep -q "^systemd-run" "$1/calls"' _ "$T/v1"
 zvm "$T/v1" --stick-power 1-3:2 --stick-power 2-4:2 --run
 check "--run: started through the hookscript's own post-start, as a unit of the node" bash -c '[ "$2" = 0 ] && grep -q "^systemd-run --quiet --collect --unit zradio-heal-109 .*/store/snippets/zradio-hook.sh 109 heal$" "$1/calls" && grep -q "DONE  attic1.s helper on nodea (zradio-heal-109.service)" "$1/out"' _ "$T/v1" "$RC"
 : > "$T/v1/calls"; zvm "$T/v1" --run
@@ -161,7 +161,7 @@ check "the same again: it runs, nothing is started" bash -c '! grep -q "^systemd
 echo "# an older hookscript" > "$T/v1/store/snippets/zradio-hook.sh"; : > "$T/v1/calls"; zvm "$T/v1" --run
 check "a new hookscript: the helper that runs the old one is stopped and started again" bash -c 'a=$(grep -n "^systemctl stop zradio-heal-109.service" "$1/calls" | cut -d: -f1); b=$(grep -n "^systemd-run .*zradio-heal-109 " "$1/calls" | cut -d: -f1); [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]' _ "$T/v1"
 pair "$T/v2"; zvm "$T/v2" --run
-check "no stick power: no helper (it would have nothing to switch)" bash -c '! grep -q "^systemd-run" "$1/calls" && ! grep -q "helper" "$1/out"' _ "$T/v2"
+check "no stick power: the helper all the same — the sync link alone" bash -c 'grep -q "^systemd-run .*zradio-heal-109 " "$1/calls" && grep -q "attic1.s helper on nodea (zradio-heal-109.service): it re-pairs attic1.s sync link when the peer.s host key changed$" "$1/out"' _ "$T/v2"
 pair "$T/v3"; : > "$T/v3/no-helper"; zvm "$T/v3" --stick-power 1-3:2 --stick-power 2-4:2 --run
 check "the helper does not start: a NOTE that says what is missing until the VM's next start; the update is not failed over it" bash -c '[ "$2" = 0 ] && grep -q "NOTE  attic1.s helper did not start on nodea" "$1/out"' _ "$T/v3" "$RC"
 pair "$T/v4"; stopped "$T/v4"; zvm "$T/v4" --stick-power 1-3:2 --stick-power 2-4:2 --run

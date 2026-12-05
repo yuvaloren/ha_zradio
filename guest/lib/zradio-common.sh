@@ -176,6 +176,12 @@ zr_markers() {
                                      # (zradio-serve hush writes it; the node's helper, host/hook.sh, reads it)
   POWERED="$STATE/power-cycled"      # the epoch of the node's last such power cycle (zradio-serve power-done)
   MISSING_SINCE="$STATE/missing-since"  # the epoch a stick's tty was first seen missing (zradio-serve down, hush)
+  SEEN_F="$STATE/change-seen"        # a device added or removed here while this VM served, its sync not done yet
+                                     # (zradio-change-watch touches it, and drops it once a sync holds the change)
+  UNSYNCED="$STATE/unsynced-change"  # the same, kept when this VM gave the radios up before that sync: the peer lacks a
+                                     # change these sticks hold (zradio-change-watch; a sync FROM this VM clears it)
+  ACCEPT="$STATE/accept-next"        # `zradio-sync drop-mine`: the next set is written over this VM's own copy, once
+  CONFLICT="$STATE/sync-conflict.json"  # the active's record: both copies changed while apart — a person decides
   zr_gate_files "$RUN" "$STATE"
 }
 zr_gate_files() { # zr_gate_files <run dir> <state dir>: the election's files there (zradio-gate writes them; in act

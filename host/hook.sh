@@ -9,24 +9,34 @@
 #               switched off and on once (a hub that hung needs that). After WAIT seconds the VM starts all the same.
 #               REFUSED only: while another running VM of this node has one of the sticks; and after WAIT for a stick
 #               the VM names through a USB mapping, because Proxmox itself refuses that start ("USB Mapping invalid").
-#   post-start  With stick power: the helper is started (below).
-#   post-stop   With stick power: the helper is stopped and the ports are switched off, so a stopped VM's sticks are
+#   post-start  The helper is started (below).
+#   post-stop   The helper is stopped. With stick power the ports are switched off, so a stopped VM's sticks are
 #               not on the air. Not while the node itself shuts down (the sticks are then there at its boot, with no
 #               power-on to wait for), and not while another running VM of this node has one of the sticks.
 #   any other phase of Proxmox: nothing.
 #
 # The helper (`zradio-hook.sh <vmid> heal`, a systemd unit zradio-heal-<vmid> that lives as long as the VM runs; no
-# file of it is installed). A VM cannot switch its own sticks' power, so every 5 minutes the helper asks it, through the
-# guest agent, whether it wants that (`zradio-serve power-wanted`: a stick that stays silent or absent on a VM that
-# does not serve). When it does, the ports are switched off for 3 s and on again, and the VM is told (`zradio-serve
-# power-done`): at most HEAL_MAX times in 24 hours, HEAL_GAP seconds apart, never while another running VM of this
-# node has one of the sticks. `heal-once` is one look.
+# file of it is installed). Every 5 minutes it asks the VM two things, in one call through the guest agent:
+#   - its sticks' power (with stick power only). A VM cannot switch it itself: `zradio-serve power-wanted` says
+#     whether it wants that (a stick that stays silent or absent on a VM that does not serve). When it does, the ports
+#     are switched off for 3 s and on again, and the VM is told (`zradio-serve power-done`): at most HEAL_MAX times in
+#     24 hours, HEAL_GAP seconds apart, never while another running VM of this node has one of the sticks.
+#   - its sync link (`zradio-sync link-status`). When the peer's host key is not the one pinned (host-key-changed:
+#     cloud-init gives a VM new SSH host keys when it takes a boot for a new machine's) or the peer refuses this VM's
+#     sync key (auth), the two VMs are paired again with the keys each gives of itself (`zradio-sync keys`), read
+#     through Proxmox — the cluster's own channel, not the network the pin protects: `zradio-sync trust` in this VM
+#     with the peer's, and in the peer (the running VM tagged zradio whose keys say SELF = this VM's PEER, and whose
+#     PEER is this VM) with this VM's. Then the link is asked again. A peer that cannot be found, or whose addresses
+#     do not match, is not paired: said once (result=repin-refused), until the link works.
+# `heal-once` is one look.
 #
 # Stick power is per VM: zradio-hook-<vmid>.conf beside this script, KEY=value (./install.sh writes it):
 #   POWER_PORTS=1-3:2 2-4:2      hub:port, as uhubctl names them. A USB 3 hub is two hubs: name the port on both.
 #   WAIT=60                      seconds a start waits for the sticks
 #   CYCLE_AFTER=25               seconds after which the ports are switched off and on
 #   HEAL_MAX=3  HEAL_GAP=900     the helper's power cycles in 24 hours at most, and the seconds between two
+#   REPIN=1                      0: the helper never pairs the two VMs again (a person does: install.sh, or zradio-sync
+#                                keys / trust by hand)
 # A port is switched through the kernel's file for it (…/<hub>-port<n>/disable, Linux 6.0 and later), the one uhubctl
 # writes. Whether that cuts the stick's power or only disconnects it is the hub's doing; the kit cannot see which.
 # Every run leaves a line in the node's journal (journalctl -t zradio): event=hook result=… vm=… phase=…
@@ -44,16 +54,17 @@ QRUN=${ZRADIO_HOOK_QEMU:-/run/qemu-server}      # <vmid>.pid: a running VM's QEM
 conf() { local v; v=$(sed -n "s/^$1=//p" "$CONF" 2>/dev/null | tail -1); echo "${v:-$2}"; }      # conf <KEY> <default>
 num() { local v; v=$(conf "$1" "$2"); [[ "$v" =~ ^[0-9]+$ ]] && echo "$v" || echo "$2"; }         # num <KEY> <default>
 POWER_PORTS=$(conf POWER_PORTS ""); WAIT=$(num WAIT 60); CYCLE_AFTER=$(num CYCLE_AFTER 25)
-HEAL_MAX=$(num HEAL_MAX 3); HEAL_GAP=$(num HEAL_GAP 900); HEAL_EVERY=$(num HEAL_EVERY 300)
+HEAL_MAX=$(num HEAL_MAX 3); HEAL_GAP=$(num HEAL_GAP 900); HEAL_EVERY=$(num HEAL_EVERY 300); REPIN=$(num REPIN 1)
 vm_name() { local n; n=$(sed -n '/^\[/q; s/^name: *//p' "$CONFS/$1.conf" 2>/dev/null | head -1); echo "${n:-VM $1}"; }
-[ "$PHASE" = pre-start ] || [ -n "$POWER_PORTS" ] || exit 0      # without stick power only a start has something to do
 NAME=$(vm_name "$VMID")
 UNIT="zradio-heal-$VMID"
 say() { echo "zradio-hook: $NAME, $PHASE: $*" >&2; }                      # the task's log
 note() { logger -t zradio -- "event=hook result=$1 vm=$NAME phase=$PHASE ${*:2}" 2>/dev/null || true; }   # the journal
 
 # The cluster's USB mappings for this node, "<mapping> <vid:pid> <bus-port or ->" each. Read once: pvesh takes a second.
-MAPS=$(pvesh get /cluster/mapping/usb --output-format json 2>/dev/null | python3 -c '
+MAPS=""
+read_maps() {
+  MAPS=$(pvesh get /cluster/mapping/usb --output-format json 2>/dev/null | python3 -c '
 import json, sys
 try: maps = json.load(sys.stdin)
 except ValueError: maps = []
@@ -61,6 +72,7 @@ for m in maps:
     for e in m.get("map", []):
         f = dict(x.split("=", 1) for x in e.split(",") if "=" in x)
         if f.get("node") == sys.argv[1]: print(m["id"], f.get("id", "-").lower(), f.get("path", "-"))' "$(hostname -s)")
+}
 usb_lines() { sed -n '/^\[/q; /^usb[0-9]*:/p' "$CONFS/$1.conf" 2>/dev/null; }      # the current config, not its snapshots
 devices_of() { # devices_of <vmid>: what its usb lines name on this node, "<vid:pid or -> <bus-port or ->" each
   local line v
@@ -82,7 +94,9 @@ where() { # where <vid:pid or -> <bus-port or ->: "<bus-port> <vid:pid>" of that
   done
   return 1
 }
-DEVS=$(devices_of "$VMID")
+DEVS=""
+# (the USB side is read for a start and for stick power only: a helper without stick power asks Proxmox nothing here)
+if [ "$PHASE" = pre-start ] || [ -n "$POWER_PORTS" ]; then read_maps; DEVS=$(devices_of "$VMID"); fi
 all_there() { # 0 when every stick of this VM is on the bus; else 1, and what is missing is printed
   local id path out=""
   while read -r id path; do
@@ -134,10 +148,73 @@ except ValueError: sys.exit(1)
 if d.get("exitcode") != 0: sys.exit(1)
 sys.stdout.write(d.get("out-data", ""))'
 }
-heal_once() { # one look of the helper: does the VM want its sticks' power switched off and on, and may it be done?
-  local out want kind since now last n o seen="$HEAL_RUN/$VMID.said" log="$HEAL_RUN/$VMID.cycles"
-  out=$(in_vm /usr/local/sbin/zradio-serve power-wanted) || return 0      # no answer, or a kit in the VM without the question
-  want=$(printf '%s\n' "$out" | sed -n 's/^WANT //p' | head -1)
+pve_exec() { # pve_exec <node> <vmid> <script>: the script's stdout, run by bash in that VM through the cluster's API (a
+  # VM on any node); 1 when the agent did not answer, or the script did not end with 0 in 30 s
+  local pid t=0 out rc
+  pid=$(pvesh create "/nodes/$1/qemu/$2/agent/exec" --command bash --input-data "$3" --output-format json 2>/dev/null | python3 -c '
+import json, sys
+try: print(int(json.load(sys.stdin)["pid"]))
+except Exception: sys.exit(1)') || return 1
+  while [ $t -lt 30 ]; do
+    out=$(pvesh get "/nodes/$1/qemu/$2/agent/exec-status" --pid "$pid" --output-format json 2>/dev/null | python3 -c '
+import json, sys
+try: d = json.load(sys.stdin)
+except ValueError: sys.exit(1)
+if not d.get("exited"): sys.exit(99)
+sys.stdout.write(d.get("out-data", "")); sys.exit(0 if d.get("exitcode") == 0 else 1)'); rc=$?
+    [ $rc = 99 ] || { [ $rc = 0 ] && printf '%s\n' "$out"; return $rc; }
+    sleep 1; t=$((t + 1))
+  done
+  return 1
+}
+key_of() { sed -n "s/^$1 //p" <<< "$2" | head -1; }     # key_of <SYNCKEY|HOSTKEY|SELF|PEER> <zradio-sync keys' lines>
+repin() { # repin <why> <the peer's address>: pair this VM and its peer again with the keys each gives of itself
+  local why=$1 peer=$2 mine theirs vms node vmid name k sk hk ps pp re='^ssh-ed25519 [A-Za-z0-9+/=]{60,80}$' seen="$HEAL_RUN/$VMID.repin"
+  said() { [ "$(cat "$seen" 2>/dev/null)" = "$1" ] && return 1; mkdir -p "$HEAL_RUN" 2>/dev/null; echo "$1" > "$seen"; }
+  refuse() { ! said "refused $why $1" || note repin-refused "why=$why peer=$peer — $2"; return 0; }
+  mine=$(in_vm /usr/local/sbin/zradio-sync keys) || { refuse no-keys "this VM did not give its keys (zradio-sync keys)"; return 0; }
+  [ "$(key_of SELF "$mine")" ] || { refuse old-kit "this VM's zradio-sync keys says no SELF (a kit before 2026-12-05)"; return 0; }
+  vms=$(pvesh get /cluster/resources --type vm --output-format json 2>/dev/null | python3 -c '
+import json, sys
+try: rs = json.load(sys.stdin)
+except ValueError: rs = []
+for r in rs:
+    if r.get("type") == "qemu" and r.get("status") == "running" and str(r.get("vmid")) != sys.argv[1] \
+            and "zradio" in str(r.get("tags", "")).replace(",", ";").split(";"):
+        print(r.get("node"), r.get("vmid"), r.get("name", "?"))' "$VMID")
+  theirs=""
+  while read -r node vmid name; do
+    [ -n "$vmid" ] || continue
+    k=$(pve_exec "$node" "$vmid" "/usr/local/sbin/zradio-sync keys") || continue
+    [ "$(key_of SELF "$k")" = "$peer" ] && { theirs=$k; break; }
+  done <<< "$vms"
+  [ -n "$theirs" ] || { refuse no-peer "no running radio VM (tag zradio) gives $peer as its address: not paired again"; return 0; }
+  sk=$(key_of SYNCKEY "$theirs"); hk=$(key_of HOSTKEY "$theirs"); pp=$(key_of PEER "$theirs"); ps=$(key_of SELF "$mine")
+  [ "$pp" = "$ps" ] || { refuse peer-mismatch "$name ($peer) names $pp as its peer, not this VM ($ps): not paired again"; return 0; }
+  [[ "$sk" =~ $re ]] && [[ "$hk" =~ $re ]] && [[ "$(key_of SYNCKEY "$mine")" =~ $re ]] && [[ "$(key_of HOSTKEY "$mine")" =~ $re ]] \
+    || { refuse bad-keys "a key is not one ed25519 public key: not paired again"; return 0; }
+  in_vm /usr/local/sbin/zradio-sync trust --sync-key "$sk" --host-key "$hk" --peer "$peer" >/dev/null \
+    || { refuse trust-here "zradio-sync trust in this VM failed"; return 0; }
+  pve_exec "$node" "$vmid" "/usr/local/sbin/zradio-sync trust --sync-key '$(key_of SYNCKEY "$mine")' --host-key '$(key_of HOSTKEY "$mine")' --peer '$ps'" >/dev/null \
+    || { refuse trust-there "zradio-sync trust in $name failed"; return 0; }
+  if in_vm /usr/local/sbin/zradio-sync link-status | grep -q '^LINK ok '; then
+    rm -f "$seen"; note repinned "why=$why peer=$peer peer_vm=$name — the two VMs are paired again with the keys each gave of itself through Proxmox (host key ${hk:12:16}…)"
+  else refuse still-broken "paired again, but the link still does not work: $(in_vm /usr/local/sbin/zradio-sync link-status | head -1)"; fi
+  return 0
+}
+heal_once() { # one look of the helper: the sync link (re-paired when the peer's host key changed), and the sticks' power
+  local out want kind since now last n o link seen="$HEAL_RUN/$VMID.said" log="$HEAL_RUN/$VMID.cycles" ask=""
+  [ -z "$POWER_PORTS" ] || ask="echo @@power; /usr/local/sbin/zradio-serve power-wanted 2>/dev/null; "
+  [ "$REPIN" = 0 ] || ask="${ask}echo @@link; /usr/local/sbin/zradio-sync link-status 2>/dev/null; "
+  [ -n "$ask" ] || return 0
+  out=$(in_vm /bin/sh -c "${ask}true") || return 0                       # one call, one qm: no answer = nothing to do
+  link=$(printf '%s\n' "$out" | sed -n '/^@@link$/,/^@@/{/^LINK /p}' | head -1)
+  case "$link" in
+    "LINK host-key-changed "*|"LINK auth "*) repin "$(cut -d' ' -f2 <<< "$link")" "$(sed -n 's/.* peer=\([^ ]*\).*/\1/p' <<< "$link")";;
+    "LINK ok "*) rm -f "$HEAL_RUN/$VMID.repin";;
+  esac
+  [ -n "$POWER_PORTS" ] || return 0
+  want=$(printf '%s\n' "$out" | sed -n '/^@@power$/,/^@@/{s/^WANT //p}' | head -1)
   [ -n "$want" ] || return 0
   kind=$(printf '%s\n' "$want" | sed -n 's/.*stick=\([a-z,]*\).*/\1/p'); since=$(printf '%s\n' "$want" | sed -n 's/.*since=\([0-9]*\).*/\1/p')
   mkdir -p "$HEAL_RUN" 2>/dev/null || return 0
@@ -187,9 +264,9 @@ case "$PHASE" in
     exit 0;;
   post-start)
     if systemctl is-active --quiet "$UNIT.service" 2>/dev/null; then exit 0; fi
-    if systemd-run --quiet --collect --unit "$UNIT" --description "zradio: $NAME's sticks, their power switched when it asks (ha_zradio)" \
+    if systemd-run --quiet --collect --unit "$UNIT" --description "zradio: $NAME's sync link, and its sticks' power when it asks (ha_zradio)" \
          -p Restart=on-failure -p RestartSec=60 "$HERE/$(basename "$0")" "$VMID" heal 2>/dev/null; then note ok "helper=$UNIT"
-    else say "the helper $UNIT did not start (systemd-run): $NAME's sticks are not power-cycled when it asks"; note fail "helper=not-started"; fi
+    else say "the helper $UNIT did not start (systemd-run): $NAME's sync link is not re-paired$([ -z "$POWER_PORTS" ] || echo ", and its sticks are not power-cycled when it asks")"; note fail "helper=not-started"; fi
     exit 0;;                          # a start is never failed over the helper
   heal)
     while :; do
@@ -200,6 +277,7 @@ case "$PHASE" in
   heal-once) heal_once; exit 0;;
   post-stop)
     systemctl stop "$UNIT.service" 2>/dev/null || true
+    [ -n "$POWER_PORTS" ] || exit 0
     if [ "$(systemctl is-system-running 2>/dev/null)" = stopping ]; then
       say "the ports $POWER_PORTS stay on: the node is shutting down"; note left-on "why=node-stopping"
     elif o=$(other_vm); then

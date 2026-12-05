@@ -145,9 +145,11 @@ In a radio VM (`qm guest exec <id> -- <command>` on its node, or ssh):
 | `zradio-sync status` | the last sync, and what the standby holds |
 | `zradio-sync reapply` | on the standby: write the last received copy onto its sticks again (after a write that failed) |
 | `zradio-switch --run` | hand the radios to the other VM |
+| `zradio-sync drop-mine` | after `result=conflict` (both copies changed while apart): give up THIS VM's copy; the next sync writes over it |
+| `zradio-sync link-status` | ask the other VM once; says why the link fails (`host-key-changed`, `auth`, `timeout`, …) |
 | `zradio-gate status` | the election on this VM: its version of the networks, its marks, and what they mean |
 | `systemctl start zradio.target` | put this VM into the pair (a reboot does too); `systemctl stop keepalived` takes it out |
-| `journalctl -t zradio` | every decision, one line each |
+| `journalctl -t zradio` | every decision, one line each. Worth an alert: `result=conflict` (a person decides), `result=loud`, `result=failed`, `result=repin-refused` |
 
 ## What to expect
 

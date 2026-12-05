@@ -60,8 +60,12 @@ echo "{\"gen\": \"$(gen_at now)\", \"reason\": \"catch-up\"}" > "$T/q3/state/las
 check "…until zradio-sync's own retry has read after it: then the mark is dropped, with no sync of the watcher's" bash -c \
   '[ ! -e "$1/state/change-seen" ] && [ "$(grep -c . "$1/calls")" = 1 ] && grep -q "result=covered" "$1/journal"' _ "$T/q3"
 env_ "$T/q4" BACKUP 0; touch -d '6 minutes ago' "$T/q4/state/change-seen"; ck "$T/q4"
-check "this VM is not the active any more: the mark dropped, no sync" bash -c '[ ! -s "$1/calls" ] && [ ! -e "$1/state/change-seen" ] &&
-  grep -q "result=dropped" "$1/journal"' _ "$T/q4"
+check "this VM is not the active any more, its change never synced: KEPT as unsynced-change (its time kept), no sync" bash -c '[ ! -s "$1/calls" ] &&
+  [ ! -e "$1/state/change-seen" ] && [ -e "$1/state/unsynced-change" ] && [ $(( $(date +%s) - $(stat -c %Y "$1/state/unsynced-change") )) -ge 300 ] &&
+  grep -q "result=kept " "$1/journal" && ! grep -q "result=dropped" "$1/journal"' _ "$T/q4"
+env_ "$T/q4b" BACKUP 0; touch -d '3 hours ago' "$T/q4b/state/unsynced-change"; touch -d '6 minutes ago' "$T/q4b/state/change-seen"; ck "$T/q4b"
+check "an older unsynced-change is replaced by the newer mark (the latest change's time)" bash -c '[ ! -e "$1/state/change-seen" ] &&
+  [ $(( $(date +%s) - $(stat -c %Y "$1/state/unsynced-change") )) -lt 3600 ]' _ "$T/q4b"
 env_ "$T/q5"; touch -d '6 minutes ago' "$T/q5/state/change-seen"; now=$(date +%s); for i in 1 2 3 4 5 6; do echo $((now - i * 600)); done \
   > "$T/q5/state/change-syncs"; ck "$T/q5"
 check "six device-change syncs in the last 24 h: no seventh, one loud line, the mark kept" bash -c '[ ! -s "$1/calls" ] &&

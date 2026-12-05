@@ -47,6 +47,16 @@ check "the sync fails: exit 1, keepalived never stopped (this VM still serves)" 
 vm "$T/s4" MASTER 1 yes 20261112T001339Z ""; sw "$T/s4"
 check "no last-sync record here: a sync is planned" has "$T/s4/out" "WOULD zradio-sync run --reason switch"
 
+echo "-- a device added or removed here since the last sync: one sync first (the standby lacks it); --no-sync: none, whatever it holds"
+vm "$T/c1"; touch "$T/c1/state/change-seen"; sw "$T/c1" --run
+check "change-seen here: a sync before the stop, though the standby holds the last sync" bash -c '[ "$2" = 0 ] && [ "$(grep -oE "^(zradio-sync run --reason switch|systemctl stop keepalived)" "$1/calls" | tr "\n" ";")" = "zradio-sync run --reason switch;systemctl stop keepalived;" ] && grep -q "a device was added or removed here since the last sync: one sync first" "$1/out"' _ "$T/c1" "$RC"
+vm "$T/c2"; touch "$T/c2/state/unsynced-change"; sw "$T/c2"
+check "unsynced-change here (a change kept from an earlier turn): a sync is planned too" has "$T/c2/out" "WOULD zradio-sync run --reason switch"
+vm "$T/c3" MASTER 1 yes 20261101T000000Z; touch "$T/c3/state/change-seen"; sw "$T/c3" --run --no-sync
+check "--no-sync: no sync even though the standby holds another set and a change is here — the standby's copy is the one kept" bash -c '[ "$2" = 0 ] && ! grep -q "zradio-sync run" "$1/calls" && grep -q "^systemctl stop keepalived" "$1/calls" && grep -q "OK    --no-sync: the standby.s copy is taken as it is" "$1/out"' _ "$T/c3" "$RC"
+vm "$T/c4"; sw "$T/c4" --run --sync --no-sync
+check "--sync and --no-sync together: refused, nothing stopped" bash -c '[ "$2" = 1 ] && ! grep -q "systemctl stop" "$1/calls"' _ "$T/c4" "$RC"
+
 echo "-- the standby does not take the role: keepalived started here again, exit 1"
 vm "$T/n" MASTER 1 no; sw "$T/n" --run
 check "exit 1, says so, keepalived running here again" bash -c '[ "$2" = 1 ] && grep -q "did not say MASTER and serving within 2 s" "$1/out" && [ "$(cat "$1/keepalived")" = 1 ] && grep -q "event=switch result=failed step=takeover" "$1/journal"' _ "$T/n" "$RC"
@@ -61,7 +71,7 @@ check "a dirty standby: refused" bash -c '[ "$2" = 1 ] && grep -q "FAIL  the sta
 vm "$T/x4"; : > "$T/x4/nostop"; sw "$T/x4" --run
 check "keepalived does not stop: exit 1, says this VM still serves" bash -c '[ "$2" = 1 ] && grep -q "systemctl stop keepalived failed — this VM still serves" "$1/out"' _ "$T/x4" "$RC"
 OUT=$(bash "$TOOL" --help 2>&1); RC=$?
-check "--help: exit 0, names the steps" bash -c '[ "$1" = 0 ] && printf "%s" "$2" | grep -q "zradio-switch \[--run\] \[--sync\]" && printf "%s" "$2" | grep -q "^#   3\. wait"' _ "$RC" "$OUT"
+check "--help: exit 0, names the steps" bash -c '[ "$1" = 0 ] && printf "%s" "$2" | grep -q "zradio-switch \[--run\] \[--sync | --no-sync\]" && printf "%s" "$2" | grep -q "^#   3\. wait"' _ "$RC" "$OUT"
 echo "-- --yield (asked for by a more advanced peer): no sync from the older copy; this VM is outdated afterward"
 vm "$T/y" MASTER 1 yes 20261101T000000Z 20261112T001339Z; sed -i 's/$/ term=5 used=yes zbfloor=7000000 wait=no/' "$T/y/peer"; echo "term=4 used=yes" > "$T/y/state/version"; sw "$T/y" --run --yield
 check "exit 0; the standby does not hold this VM's last sync, yet no sync is run" bash -c '[ "$2" = 0 ] && ! grep -q "zradio-sync run" "$1/calls" && grep -q "OK    --yield" "$1/out"' _ "$T/y" "$RC"

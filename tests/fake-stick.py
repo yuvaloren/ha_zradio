@@ -10,6 +10,8 @@ once it is ready. Every frame received is appended to the log as one line ("zwav
 Config, Z-Wave: {"home_id": 3517100996, "nodes": [1, 2, 3]}, and where a test needs them:
   "lr_nodes": [256, 300]   its Long Range nodes (GetLongRangeNodes); "lr": false = a controller without that function;
                            "lr_silent": true = one that lists the function and does not answer it
+  "node_info": {"5": "d3dc01041001"}   a node's GetNodeProtocolInfo answer (default: d3 9c 00 04 <id> 01 for a node in
+                           its lists, all zeros for one not); "node_info_silent": [5] = never answered for those
   "nvm_size": 500          the NVM's size (512); "nvm_max_read": 48 = a read that asks for more is answered with no
                            data (as some SDK versions do); "nvm_stall": 128 = the read at that offset is never answered
 Zigbee: {"ieee": "00:12:4b:00:aa:bb:cc:dd", "on_network": true, "ext_pan": "dd:dd:dd:dd:dd:dd:dd:dd", "state": 9};
@@ -23,6 +25,7 @@ ZW_REQUEST, ZW_RESPONSE = 0x00, 0x01
 GET_INIT_DATA, GET_CAPABILITIES, SOFT_RESET, GET_PROTOCOL_VERSION = 0x02, 0x07, 0x08, 0x09
 SERIAL_API_STARTED, SERIAL_API_SETUP, SET_RF_RECEIVE_MODE = 0x0A, 0x0B, 0x10
 GET_CONTROLLER_ID, NVM_OPS, HARD_RESET, GET_LR_NODES = 0x20, 0x2E, 0x42, 0xDA
+GET_NODE_PROTOCOL_INFO = 0x41
 SETUP_GET_POWERLEVEL16, SETUP_GET_RF_REGION = 0x13, 0x20
 NVM_OPEN, NVM_READ, NVM_CLOSE, NVM_OK, NVM_EOF = 0x00, 0x01, 0x03, 0x00, 0xFF
 NODEMASK_BYTES = 29
@@ -39,7 +42,7 @@ LR_FIRST_NODE, LR_MASK_BYTES = 256, 128                               # the firm
 NVM_CHUNK = 0x40                                                      # bytes a read answers: less than asked, as a real stick does
 HOME_ID_AFTER_RESET = 0xE0E1E2E3                                      # a hard reset gives the stick a new home ID
 FUNCS = {GET_INIT_DATA, GET_CAPABILITIES, SOFT_RESET, GET_PROTOCOL_VERSION, SERIAL_API_SETUP, SET_RF_RECEIVE_MODE,
-         GET_CONTROLLER_ID, NVM_OPS, HARD_RESET}
+         GET_CONTROLLER_ID, NVM_OPS, HARD_RESET, GET_NODE_PROTOCOL_INFO}
 FUNC_BITMASK_BYTES = 32
 
 # Z-Stack MT (ZNP)
@@ -73,6 +76,8 @@ class ZWave:
         self.nvm = NVM_BYTES[:cfg.get("nvm_size", len(NVM_BYTES))]
         self.nvm_max_read, self.nvm_stall = cfg.get("nvm_max_read", 0xFF), cfg.get("nvm_stall")
         self.rf_on = True
+        self.node_info = {int(k): bytes.fromhex(v) for k, v in cfg.get("node_info", {}).items()}
+        self.node_info_silent = set(cfg.get("node_info_silent", []))
 
     @staticmethod
     def frame(typ, func, payload=b""):
@@ -119,6 +124,12 @@ class ZWave:
             return r(bytes([SETUP_GET_RF_REGION, RF_REGION_USA_LR]))
         if func == SERIAL_API_SETUP and pl[:1] == bytes([SETUP_GET_POWERLEVEL16]):
             return r(bytes([SETUP_GET_POWERLEVEL16]) + TX_POWER_DECI_DBM.to_bytes(2, "big") + bytes(2))
+        if func == GET_NODE_PROTOCOL_INFO:                             # [node id, 1 byte (8-bit mode)]
+            n = int.from_bytes(pl, "big")
+            if n in self.node_info_silent:
+                return b""
+            known = n in self.nodes or n in self.lr_nodes
+            return r(self.node_info.get(n, bytes([0xD3, 0x9C, 0x00, 0x04, n & 0xFF, 0x01]) if known else bytes(6)))
         if func == SET_RF_RECEIVE_MODE:
             self.rf_on = bool(pl[0])
             return r(bytes([1]))                                       # success

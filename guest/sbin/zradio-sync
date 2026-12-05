@@ -18,8 +18,27 @@
 #         3. send + apply: manifest.json + the two files over ssh into the standby's `receive`, which writes them onto
 #            its sticks (zradio-apply; the Zigbee frame counter raised by $BUMP), verifies both identities, silences
 #            the sticks again (zradio-serve down) and answers SYNCED. Retried ($RETRY_PAUSES s) without a second read.
+#            The standby first makes sure it loses nothing (THE NEWER COPY, below): else it answers REFUSED newer.
 #         4. the record: $STATE/last-sync.json. A sync that did not end in SYNCED leaves $STATE/sync-pending.json and
 #            the read set (0700, under $SECRETS/out): `tick` sends it again.
+#       THE NEWER COPY. A sync never writes over a copy that holds something the active's does not. Before it writes,
+#       the standby reads its own sticks' members (the Z-Wave nodes, each with its protocol info; the Zigbee devices)
+#       and compares them with the set's, and it looks for a change it saw as the active that never reached the peer
+#       ($UNSYNCED; zradio-change-watch keeps it). A member counts as its own only when it is in neither the set nor
+#       $BASE — what its sticks held right after its last write of a set (read again then): one the active has let go
+#       since (a device removed there) is not. Either one = `REFUSED newer change=… extra=… lacks=…`. Then the
+#       active decides, by one rule — if the two lose sync, the more recently updated copy is kept:
+#         - the standby LACKS nothing the active's set holds, and the active has no change of its own that the
+#           standby lacks: the standby's copy is the newer one and has everything. The active asks the standby to
+#           raise its Zigbee frame counter above the active's (`raise N`) and hands the radios over (zradio-switch
+#           --run --no-sync): `event=sync result=handover`. The new active syncs this VM within 15 min.
+#         - else BOTH copies changed while apart: nothing is synced, nobody is switched, `event=sync result=conflict`
+#           (loud, again every 6 h) and $CONFLICT. A person decides: `zradio-sync drop-mine` on the VM whose copy is
+#           to go (on the active: hand the radios over first, `zradio-switch --run --no-sync`). The sync then goes on.
+#       A standby with standby-dirty is written anyway (its sticks are in doubt); a set from a kit that sends no members
+#       is checked for the change mark only; a stick of ANOTHER network (another home ID or coordinator: a rebuilt
+#       standby) is no copy of this one and is written. A standby whose own sticks could not be read for the check
+#       answers `REFUSED unchecked <which>` (not written; the active keeps the set and tries again).
 #       On a VM that is not the active: exit 0, nothing done (the timers run on both).
 #       --rehearse: on a VM that does NOT serve — its own sticks are read and left silent; for a build's proof on the
 #            standby with ZRADIO_SYNC_PEER pointed at itself. Refused on a VM that serves.
@@ -35,13 +54,18 @@
 #                       It is also where this VM's version advances: Home Assistant connected in a confirmed turn,
 #                       and the peer — asked first — not ahead. `beat --quiet`: that check without the journal line
 #                       (zradio-gate runs it every few seconds while a turn is not used yet).
-#   zradio-sync peer-hello   the other VM's hello line, over the sync's ssh (zradio-switch asks with it)
+#   zradio-sync peer-hello   the other VM's hello line, over the sync's ssh (zradio-switch asks with it); when the peer
+#                       does not answer, why, on stderr (link=host-key-changed|host-key-unknown|auth|refused|timeout|…)
+#   zradio-sync link-status  one hello now, one line: `LINK ok peer=ADDR`, or `LINK <why> peer=ADDR pinned=<key>` —
+#                       the node's helper (host/hook.sh) asks it, and pairs the two again on host-key-changed or auth
 #   zradio-sync status   the records, readable
-#   zradio-sync keys     make this VM's sync key if missing; print its PUBLIC half and this VM's ssh host key
+#   zradio-sync keys     make this VM's sync key if missing; print its PUBLIC half, this VM's ssh host key, SELF and PEER
+#   zradio-sync drop-mine    on a VM that does not serve: give its own copy up — the change marks go, and the next set
+#                       from the active is written over its sticks without the newer-copy check (once, within 24 h)
 #   zradio-sync trust --sync-key 'ssh-ed25519 AAAA…' --host-key 'ssh-ed25519 AAAA…' [--peer ADDR]
 #                       the peer's two public keys: its host key pinned for PEER, its sync key allowed to run
 #                       `zradio-sync serve-ssh` from PEER and nothing else (authorized_keys: command=, from=, restrict)
-#   zradio-sync serve-ssh   the forced command: hello | receive | poke | yield <term> <used> (from
+#   zradio-sync serve-ssh   the forced command: hello | receive | poke | yield <term> <used> | raise <N> (from
 #                       SSH_ORIGINAL_COMMAND); anything else is refused
 #   zradio-sync peer-poke   ask the serving peer to run its tick now (a returning standby wants its sync at once)
 #   zradio-sync peer-yield  ask the serving peer to hand the radios over: only honored when this VM's version is
@@ -59,7 +83,8 @@
 # sticks lock (zradio-common.sh). The read holds the sticks lock throughout; a standby's write takes it only to mark
 # itself (applying, standby-dirty) on a VM that does not serve — zradio-serve up and hush look at those marks under it.
 #
-# What never happens: a set applied on a VM that serves; a set older than the one the standby holds; a key, an NVM byte
+# What never happens: a set applied on a VM that serves; a set older than the one the standby holds; a set written over
+# a copy that holds a member or a change the set lacks (THE NEWER COPY); a key, an NVM byte
 # or the Zigbee network key on stdout or in the journal. The Zigbee counter: the standby's copy starts $BUMP frames
 # above the active's reading [V reference network, 11 nightly copies: the live counter grew 20–30 thousand a day].
 # Journal lines: `zradio: event=sync result=…` (the active) and `event=sync-apply result=…` (the standby).
@@ -96,6 +121,9 @@ READ_TIMEOUT=90           # s for one stick's read (the NVM read, zigpy's backup
 NVM_BUDGET=75             # s the probe may spend on the NVM read's commands: less than READ_TIMEOUT, so that the probe
                           # ends by itself, closes the NVM and says why, before `timeout` would kill it
 HELLO_TIMEOUT=15          # s for a hello / poke over ssh
+RAISE_TIMEOUT=300         # s for the standby's counter raise before a handover (its zigpy backup + restore) [V ~ 30 s]
+CONFLICT_EVERY=21600      # s: a conflict that waits for a person is said again (loud) this often
+ACCEPT_MAX=86400          # s: drop-mine's permission is good for one set within this time
 BEAT_TIMEOUT=10           # s for beat's hello (it runs every few seconds from zradio-gate)
 YIELD_TIMEOUT=90          # s for the peer's handover (zradio-switch there waits 20 s for this VM to serve)
 RETRY_FIRST=900           # s: a failed sync's next try waits 15 min (each read is a pause for Home Assistant) …
@@ -103,7 +131,9 @@ RETRY_MAX=21600           # … doubling, 6 h at most
 TICK_EARLY=60             # s a tick may come before its 15 minutes (the timer's accuracy) and still count
 OUTD="$SECRETS/out"; IND="$SECRETS/in"
 PENDING="$STATE/sync-pending.json"; LAST="$STATE/last-sync.json"; SYNCED="$STATE/synced.json"
+BASE="$STATE/members-baseline.json"   # what this VM's sticks held right after its last write of the active's set
 FLOOR_F="$STATE/counter-floor"            # the highest Zigbee frame counter this VM's stick is known to have used
+LINK_F="$RUN/link"                         # the last ssh to the peer: `ok <epoch>` or `<why> <epoch> <ssh's first line>`
 zr_markers
 
 load_conf() { # the pair's conf and this VM's radios; ZW / ZB = the ttys
@@ -133,12 +163,42 @@ synced_here() { # the kinds this VM can sync, as "zwave:<family> zigbee:<family>
 is_active() { zr_serving && [ "$(zr_role)" = MASTER ]; }
 in_set() { [ -z "$2" ] || [ "$2" = "$1" ]; }       # in_set <kind> <only|"">: that network is part of this set
 first_fail() { grep -E 'FAIL' "$1" 2>/dev/null | head -1 | cut -c1-120; }
-peer_ssh() { # peer_ssh <timeout s> <remote command>: stdin passes through
+peer_ssh() { # peer_ssh <timeout s> <remote command>: stdin passes through. ssh's own words go to a file, and why the
+  # link failed, if it did, to $LINK_F (link_why reads it): a stale host key must not read as "did not answer"
   [ -n "$PEER" ] || { echo "zradio-sync: no peer yet (PEER is not set in $ZR_CONF: the pair's other VM is not installed)" >&2; return 255; }
+  local e rc
+  mkdir -p "$RUN" 2>/dev/null; e=$(mktemp "$RUN/ssh.XXXXXX" 2>/dev/null) || e=/dev/null
   timeout "$1" "$SSH" -F /dev/null -i "$KEYF" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$KNOWN" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=5 \
-    -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -b "$SELF" "root@$PEER" "$2"
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -b "$SELF" "root@$PEER" "$2" 2>"$e"; rc=$?
+  [ "$e" != /dev/null ] || return $rc
+  if [ $rc = 0 ]; then echo "ok $(date +%s)" > "$e.l"
+  else printf '%s %s %s\n' "$(ssh_why "$e" "$rc")" "$(date +%s)" "$(grep -v '^@' "$e" | grep -v '^ *$' | head -1 | cut -c1-160)" > "$e.l"; fi
+  mv -f "$e.l" "$LINK_F" 2>/dev/null; cat "$e" >&2; rm -f "$e"
+  return $rc
 }
+ssh_why() { # ssh_why <ssh's stderr file> <exit code>: one word for why the link to the peer failed
+  if grep -qiE 'host key verification failed|remote host identification has changed|host key for .* has changed' "$1"; then echo host-key-changed
+  elif grep -qiE 'no [a-z0-9-]+ host key is known|host key is not known' "$1"; then echo host-key-unknown
+  elif grep -qi 'permission denied' "$1"; then echo auth
+  elif grep -qi 'connection refused' "$1"; then echo refused
+  elif [ "$2" = 124 ] || grep -qiE 'timed out' "$1"; then echo timeout
+  elif grep -qiE 'no route to host|network is unreachable|could not resolve' "$1"; then echo unreachable
+  elif [ "$2" = 255 ]; then echo ssh-failed
+  else echo no-answer; fi
+}
+link_why() { # the word and ssh's line of the last failed link to the peer ("" when the last one worked)
+  local w l; w=$(cat "$LINK_F" 2>/dev/null); case "$w" in ""|ok\ *) return 0;; esac
+  l=$(printf '%s' "$w" | cut -s -d' ' -f3-)
+  printf 'link=%s%s' "${w%% *}" "${l:+ (ssh: $l)}"
+}
+changed_here() { # yes: these sticks hold a device change the peer may lack (a sync from here not done yet)
+  [ -e "$SEEN_F" ] || [ -e "$UNSYNCED" ] && echo yes || echo no
+}
+changed_since() { local f t=""; for f in "$SEEN_F" "$UNSYNCED"; do [ -e "$f" ] && t="$t $(stat -c %Y "$f")"; done
+  # shellcheck disable=SC2086  # the epochs, as words
+  [ -n "$t" ] && date -u -d "@$(printf '%s\n' $t | sort -n | tail -1)" +%Y-%m-%dT%H:%M:%SZ || echo -; }
+accept_ok() { [ -e "$ACCEPT" ] && [ $(( $(date +%s) - $(stat -c %Y "$ACCEPT") )) -lt "$ACCEPT_MAX" ]; }
 
 # ---------------------------------------------------------------- the Python half: the sets and the records
 syncpy() { # syncpy <mode> <args…>: one place for what is easier in Python; a check that fails prints "BAD <why>", exit 1
@@ -149,6 +209,8 @@ syncpy() { # syncpy <mode> <args…>: one place for what is easier in Python; a 
   #   applied <file> <gen> <only> <id> <secs>                         the standby's record (synced.json)
   #   sent <file> <gen> <reason> <peer> <pause_s> <total_s> <tries> <answer>   the active's record (last-sync.json)
   #   pending <file> <gen> <why> <count: 1|0>                          a sync not confirmed yet (sync-pending.json)
+  #   newer <set dir> <own dir> <changed yes|no> <since>   the standby's members against the set's: "" (nothing here
+  #                                         that the set lacks), or "change=… since=… extra=N lacks=N extra_ids=… lacks_ids=…"
   python3 - "$@" <<'PY'
 import hashlib, json, os, re, sys, time
 FORMAT = "zradio sync v1"
@@ -187,6 +249,98 @@ def zigbee_network(j, what):
     return ":".join(ieee[i:i + 2] for i in range(0, 16, 2)), pan, ch, key, fc
 
 def on_a_network(key, pan): return not set(key.lower()) <= {"0"} and pan not in ("ffff", "fffe")
+
+def zigbee_members(j):
+    """The devices a coordinator's backup knows, by IEEE address (zigpy's open coordinator backup: devices[].ieee_address)."""
+    out = set()
+    for dv in j.get("devices") or []:
+        a = str((dv or {}).get("ieee_address") or "").lower().replace(":", "")
+        if re.fullmatch(r"[0-9a-f]{16}", a): out.add(":".join(a[i:i + 2] for i in range(0, 16, 2)))
+    return sorted(out)
+
+def zwave_diff(mine, mine_info, theirs, theirs_info):
+    """Two copies of one Z-Wave network, node by node: (what mine holds that theirs lacks, the reverse) as words
+    "<id>/<protocol info>". The same id with other protocol info on each side (a node removed and its id given to
+    another device while they were apart) is in both; a node whose info one side could not read is compared by id."""
+    mi, ti = mine_info or {}, theirs_info or {}
+    m, t = {int(n) for n in mine}, {int(n) for n in theirs}
+    w = lambda n, info: "%d/%s" % (n, info.get(str(n)) or "-")
+    extra = [w(n, mi) for n in sorted(m - t)]; lacks = [w(n, ti) for n in sorted(t - m)]
+    for n in sorted(m & t):
+        a, b = mi.get(str(n)), ti.get(str(n))
+        if a and b and a != b: extra.append(w(n, mi)); lacks.append(w(n, ti))
+    return extra, lacks
+
+def own_zwave(od, m):
+    """this VM's own Z-Wave read (own-zw.json), when it is of the set's network: (nodes, info), else None"""
+    try: o = (json.load(open(os.path.join(od, "own-zw.json"))) or {}).get("zwave") or {}
+    except (OSError, ValueError, AttributeError): return None
+    if not o.get("ok") or not isinstance(o.get("nodes"), list): return None
+    if str(o.get("home_id_hex") or "").lower() != str((m.get("zwave") or {}).get("home_id") or "").lower(): return "other"
+    return o["nodes"] + (o.get("lr_nodes") or []), o.get("node_info") or {}
+
+def own_zigbee(od, m):
+    """this VM's own coordinator backup (own-zb.json), when it is of the set's network: its devices, else None"""
+    try:
+        j = json.load(open(os.path.join(od, "own-zb.json"))); ieee, pan = str(j.get("coordinator_ieee") or "").lower(), str(j.get("pan_id") or "").lower()
+    except (OSError, ValueError, AttributeError): return None
+    if not isinstance(j, dict) or not ieee: return None
+    if ":".join(ieee[i:i + 2] for i in range(0, 16, 2)) != (m.get("zigbee") or {}).get("ieee") or pan != str((m.get("zigbee") or {}).get("pan_id")): return "other"
+    return zigbee_members(j)
+
+def baseline(p, sd, od, only, gen):
+    """After a write: what these sticks hold now, read again (a restore may leave entries of its own), or the set's
+    members when that read failed — per network written; a network whose set carries no members has no baseline."""
+    m = load(os.path.join(sd, "manifest.json"), "manifest.json")
+    b = old_record(p); b["gen"] = gen
+    for net in (("zwave", "zigbee") if only == "both" else (only,)):
+        c = (m.get(net) or {}).get("content")
+        if not isinstance(c, dict): b.pop(net, None); continue
+        o = own_zwave(od, m) if net == "zwave" else own_zigbee(od, m)
+        if net == "zwave":
+            b[net] = {"from": "own", "nodes": o[0], "info": o[1]} if isinstance(o, tuple) else \
+                     {"from": "set", "nodes": list(c.get("nodes") or []) + list(c.get("lr_nodes") or []), "info": c.get("info") or {}}
+        else:
+            b[net] = {"from": "own", "devices": o} if isinstance(o, list) else {"from": "set", "devices": list(c.get("devices") or [])}
+    write_record(p, b)
+
+def newer(sd, od, changed, since, basep=""):
+    m = load(os.path.join(sd, "manifest.json"), "manifest.json")
+    extra, lacks, unread = [], [], []
+    base = old_record(basep) if basep else {}
+    zc = (m.get("zwave") or {}).get("content")
+    zo = os.path.join(od, "own-zw.json")
+    if isinstance(zc, dict):
+        try: o = (json.load(open(zo)) or {}).get("zwave") or {}
+        except (OSError, ValueError, AttributeError): o = {}
+        if not o.get("ok") or not isinstance(o.get("nodes"), list): unread.append("zwave")
+        elif str(o.get("home_id_hex") or "").lower() == str(m["zwave"].get("home_id") or "").lower():
+            x, l = zwave_diff(o["nodes"] + (o.get("lr_nodes") or []), o.get("node_info"),
+                              list(zc.get("nodes") or []) + list(zc.get("lr_nodes") or []), zc.get("info"))
+            bz = base.get("zwave") or {}; bn, bi = {int(n) for n in bz.get("nodes") or []}, bz.get("info") or {}
+            def had(word):              # in the last write's baseline: the active gave it, and has since let it go
+                n, info = word.split("/", 1); n = int(n)
+                return n in bn and (info == "-" or not bi.get(str(n)) or bi.get(str(n)) == info)
+            extra += ["zwave:" + k for k in x if not had(k)]; lacks += ["zwave:" + k for k in l]
+    bc = (m.get("zigbee") or {}).get("content")
+    bo = os.path.join(od, "own-zb.json")
+    if isinstance(bc, dict):
+        try:
+            j = json.load(open(bo)); ieee, pan = str(j.get("coordinator_ieee") or "").lower(), str(j.get("pan_id") or "").lower()
+        except (OSError, ValueError, AttributeError): j, ieee, pan = None, "", ""
+        if not isinstance(j, dict) or not ieee: unread.append("zigbee")
+        elif ":".join(ieee[i:i + 2] for i in range(0, 16, 2)) == m["zigbee"].get("ieee") and pan == str(m["zigbee"].get("pan_id")):
+            mine, theirs = set(zigbee_members(j)), set(bc.get("devices") or [])
+            had = set((base.get("zigbee") or {}).get("devices") or [])
+            extra += ["zigbee:" + k for k in sorted(mine - theirs - had)]
+            lacks += ["zigbee:" + k for k in sorted(theirs - mine)]
+    # (a stick that holds ANOTHER network — another home ID, another coordinator — is no copy of this one: no members
+    # are compared, the set is written over it, as on a rebuilt standby. A stick that could not be read is in doubt.)
+    if unread and changed != "yes" and not extra:
+        print("unchecked " + ",".join(unread)); return
+    if changed == "yes" or extra:
+        short = lambda xs: (",".join(xs[:6]) + (",+%d" % (len(xs) - 6) if len(xs) > 6 else "")) or "-"
+        print("change=%s since=%s extra=%d lacks=%d extra_ids=%s lacks_ids=%s" % (changed, since, len(extra), len(lacks), short(extra), short(lacks)))
 
 def raise_counter(j, start, bump):
     """The backup's frame counter set to start + bump; BAD when that leaves no room under the 32-bit limit."""
@@ -257,13 +411,15 @@ def manifest(d, gen, only, reason, pause, name, term):
         if not isinstance(rf.get("region"), int) or not isinstance(rf.get("tx_power_dbm"), (int, float)): bad("the Z-Wave read gave no RF config")
         m["zwave"] = {"home_id": z["home_id_hex"].lower(), "nodes": z["node_count"], "rf_region": rf["region"],
                       "tx_power_dbm": rf["tx_power_dbm"], "bytes": size, "sha256": sha(d, "zwave-nvm.bin")}
+        if isinstance(z.get("nodes"), list):          # the members, for the standby's newer-copy check
+            m["zwave"]["content"] = {"nodes": z["nodes"], "lr_nodes": z.get("lr_nodes"), "info": z.get("node_info")}
         ident.append("zwave=%s/%d" % (m["zwave"]["home_id"], m["zwave"]["nodes"]))
     if only in ("", "zigbee"):
         j = load(os.path.join(d, "zha-backup.json"), "zigpy's backup")
         ieee, pan, ch, key, fc = zigbee_network(j, "zigpy's backup")
         if not on_a_network(key, pan): bad("the coordinator is not on a network (blank key or PAN)")
         m["zigbee"] = {"ieee": ieee, "pan_id": pan, "channel": ch, "frame_counter": fc, "devices": len(j.get("devices") or []),
-                       "sha256": sha(d, "zha-backup.json")}
+                       "sha256": sha(d, "zha-backup.json"), "content": {"devices": zigbee_members(j)}}
         ident.append("zigbee=%s/%s/%d" % (ieee, pan, ch))
     write_private(os.path.join(d, "manifest.json"), m, indent=1)
     print(",".join(ident))
@@ -295,7 +451,8 @@ def pending(p, gen, why, count):
     write_record(p, {"gen": gen, "why": why, "since_utc": old.get("since_utc") or utc(),
                      "attempts": int(old.get("attempts") or 0) + int(count)})
 
-{"prep": prep, "manifest": manifest, "raise": raise_own, "applied": applied, "sent": sent, "pending": pending}[sys.argv[1]](*sys.argv[2:])
+{"prep": prep, "manifest": manifest, "raise": raise_own, "applied": applied, "sent": sent, "pending": pending,
+ "newer": newer, "baseline": baseline}[sys.argv[1]](*sys.argv[2:])
 PY
 }
 
@@ -309,8 +466,8 @@ hello_line() {
   t=$(cat "$TURN_F" 2>/dev/null); [ -n "$t" ] || t=none
   printf 'HELLO name=%s role=%s serving=%s gen=%s dirty=%s applying=%s zwave=%s zigbee=%s' "$NAME" "$(zr_role)" "$s" "$g" "$d" "$a" \
     "$ZWAVE${ZWAVE_FAMILY:+:$ZWAVE_FAMILY}" "$ZIGBEE${ZIGBEE_FAMILY:+:$ZIGBEE_FAMILY}"
-  printf ' term=%s used=%s turn=%s client=%s outdated=%s wait=%s prio=%s zbfloor=%s last=%s\n' \
-    "$ZR_TERM" "$ZR_USED" "$t" "$(client_state)" "$o" "$w" "$PRIORITY" "$(floor)" "$l"
+  printf ' term=%s used=%s turn=%s client=%s outdated=%s wait=%s prio=%s zbfloor=%s last=%s changed=%s accept=%s\n' \
+    "$ZR_TERM" "$ZR_USED" "$t" "$(client_state)" "$o" "$w" "$PRIORITY" "$(floor)" "$l" "$(changed_here)" "$(accept_ok && echo yes || echo no)"
 }
 # standby-dirty names the networks whose stick is in doubt, one per line (zwave, zigbee). The VM does not serve while
 # the file is there, whatever it names. A write clears only what it wrote: a Zigbee-only write (self-raise, --only
@@ -390,10 +547,56 @@ apply_set() { # apply_set <dir> <gen> <only|both> <id> [term] [zigbee counter wr
   set_floor "$zfloor"
   rm -f "$d/zwave-nvm.bin" "$d/zha-backup.json" "$d/zha-backup-restore.json"   # written and verified: no image stays at rest
   rm -f "$d"/*.log "$d"/*.err                                                  # nor the writer's logs (zigpy's can hold key material)
+  record_baseline "$d" "$only" "$gen"
   log sync-apply ok "gen=$gen $id apply_s=$(zr_since "$t0") — the sticks hold the set and are silent" >&2
   echo "SYNCED gen=$gen $id apply_s=$(zr_since "$t0")"
 }
+record_baseline() { # record_baseline <set dir> <only|both> <gen>: what these sticks hold right after the write, for the
+  # next newer-copy check: a member the active let go since (a device it removed) is not this VM's own — only one in
+  # neither the next set nor this baseline is. Read again (a restore may leave entries of its own); the set's members
+  # when that read fails.
+  local d=$1 only=$2 gen=$3 own="$1/.base"
+  rm -rf "$own"; mkdir -m 700 "$own" 2>/dev/null || return 0
+  if [ "$(zr_json "$d/manifest.json" zwave.content.nodes)" != "" ] || [ "$(zr_json "$d/manifest.json" zigbee.content)" != "" ]; then
+    own_members "$own" "$only" >/dev/null 2>&1 || true
+  fi
+  syncpy baseline "$BASE" "$d" "$own" "$only" "$gen" 2>/dev/null \
+    || log sync-apply note "gen=$gen — the members' baseline was not written: the next newer-copy check counts every member the next set lacks" >&2
+  rm -rf "$own"
+}
 drop_out() { rm -rf "$OUTD"; rm -f "$PENDING"; }   # a read set from an earlier turn as the active is never sent later
+own_members() { # own_members <dir> <only|both>: this standby's own sticks, read (never written) under the sticks lock —
+  # own-zw.json (the probe: home ID, the nodes and their protocol info) and own-zb.json (zigpy's backup: the devices; it
+  # holds the network key, so the dir is 0700 and goes with the set). Then the sticks are silenced again. 1: the lock did
+  # not come; 2: this VM serves (WHY says which).
+  local d=$1 only=$2
+  zr_sticks_lock || { WHY="the sticks were held for more than $ZR_LOCK_WAIT s"; return 1; }
+  if zr_master_or_serving; then zr_sticks_unlock; WHY="this VM serves (ser2net active or MASTER)"; return 2; fi
+  if [ "$only" != zigbee ] && [ -n "$ZW" ]; then
+    ( umask 077; timeout --foreground -k 5 "$READ_TIMEOUT" python3 "$PROBE" --zwave "$ZW" --node-info --json > "$d/own-zw.json" 2> "$d/own-zw.err" ) \
+      || rm -f "$d/own-zw.json"
+  fi
+  if [ "$only" != zwave ] && [ -n "$ZB" ]; then
+    ( umask 077; timeout --foreground -k 5 "$READ_TIMEOUT" "$ZIGPY" radio znp "$ZB" backup "$d/own-zb.json" > "$d/own-zb.log" 2>&1 ) \
+      || rm -f "$d/own-zb.json"
+  fi
+  zr_sticks_unlock
+  "$SERVE" down > "$d/own-down.log" 2>&1 || true      # a read talks to the coordinator: it is silenced again either way
+  return 0
+}
+newer_here() { # newer_here <set dir> <only|both>: "" when this standby holds nothing the set lacks; else the words of
+  # REFUSED newer. A standby-dirty one is in doubt: nothing of it is kept, it is written.
+  local d=$1 only=$2 own r
+  [ ! -e "$DIRTY" ] || return 0
+  own="$d/.own"; rm -rf "$own"; mkdir -m 700 "$own" || return 0
+  if [ "$(zr_json "$d/manifest.json" zwave.content.nodes)" != "" ] || [ "$(zr_json "$d/manifest.json" zigbee.content)" != "" ]; then
+    own_members "$own" "$only"; case $? in
+      0) ;; 2) rm -rf "$own"; printf 'serves %s' "$WHY"; return 0;; *) rm -rf "$own"; printf 'busy %s' "$WHY"; return 0;; esac
+  fi
+  r=$(syncpy newer "$d" "$own" "$(changed_here)" "$(changed_since)" "$BASE") || r=""
+  rm -rf "$own"
+  printf '%s' "$r"
+}
 cmd_receive() {
   zr_need_root; mkdir -p "$RUN" "$IND"; chmod 700 "$SECRETS" "$IND" 2>/dev/null
   exec 8>"$RUN/sync-in.lock"; flock -n 8 || { echo "FAILED busy — another set is being applied"; exit 75; }
@@ -422,6 +625,30 @@ in act mode an older copy would not be written over a newer one (observe mode: i
   done
   cur=$(zr_json "$SYNCED" gen)
   if [ -n "$cur" ] && [[ "$gen" < "$cur" ]]; then rm -rf "$tmp"; echo "REFUSED stale: this VM holds $cur, the set is $gen"; exit 1; fi
+  local nw
+  if accept_ok; then
+    rm -f "$ACCEPT"
+    log sync-apply note "gen=$gen — this VM's own copy was given up (zradio-sync drop-mine): the set is written over it without the newer-copy check" >&2
+  else
+    nw=$(newer_here "$tmp" "$only")
+    case "${nw%% *}" in        # (as apply_set's own refusals: a lock that did not come is FAILED, the active tries again)
+      serves) rm -rf "$tmp"; log sync-apply refused "gen=$gen — ${nw#serves }: nothing written" >&2
+              echo "REFUSED ${nw#serves }: nothing is written onto an active's sticks"; exit 1;;
+      busy)   rm -rf "$tmp"; log sync-apply refused "gen=$gen — ${nw#busy }: nothing written" >&2
+              echo "FAILED ${nw#busy }: nothing was written"; exit 1;; esac
+    if [ "${nw%% *}" = unchecked ]; then
+      rm -rf "$tmp"
+      log sync-apply refused "gen=$gen — this VM's own sticks could not be read for the newer-copy check (${nw#unchecked }): \
+not written over a copy that may hold what the set lacks; the active sends it again (zradio-sync drop-mine here gives this copy up)" >&2
+      echo "REFUSED unchecked ${nw#unchecked }: this VM's own sticks could not be read for the newer-copy check"; exit 1
+    fi
+    if [ -n "$nw" ]; then
+      rm -rf "$tmp"
+      log sync-apply refused "gen=$gen — these sticks hold what the set lacks, or a change the active never got ($nw): \
+not written over; the active decides (the newer copy has everything: it takes the radios; else a person does)" >&2
+      echo "REFUSED newer $nw"; exit 1
+    fi
+  fi
   rm -rf "$IND/current"; mv "$tmp" "$IND/current"
   apply_set "$IND/current" "$gen" "$only" "$id" "$st" "$(zr_field "$p" floor)"
 }
@@ -475,7 +702,7 @@ read_sticks() { # read_sticks <dir> <only|""> <live: 1|0> — the pause; sets PA
     RF_OFF=1
     ( umask 077
       zr_receiver off "$ZW" "$d/rf-off.err" || { echo "the receiver did not answer 'off' ($(first_fail "$d/rf-off.err"))" > "$d/zwave.why"; exit 1; }
-      ( cd "$d" && timeout --foreground -k 5 "$READ_TIMEOUT" python3 "$PROBE" --zwave "$ZW" --budget "$NVM_BUDGET" --nvm-dump zwave-nvm.bin --json \
+      ( cd "$d" && timeout --foreground -k 5 "$READ_TIMEOUT" python3 "$PROBE" --zwave "$ZW" --budget "$NVM_BUDGET" --node-info --nvm-dump zwave-nvm.bin --json \
           > zw-probe.json 2> zw-probe.err ) || { echo "the NVM read failed ($(first_fail "$d/zw-probe.err"))" > "$d/zwave.why"; exit 1; }
     ) & zp=$!
   fi
@@ -514,6 +741,49 @@ send_set() { # send_set <dir>: tar over ssh into the peer's receive; ANSWER = it
   case "$ANSWER" in SYNCED\ gen=*) return 0;; *) return 1;; esac
 }
 write_pending() { syncpy pending "$PENDING" "$1" "$2" "${3:-1}"; }   # <gen> <why> [count 1|0: 0 = it cost Home Assistant nothing]
+link_advice() { # what a person can do about the link, when ssh said why
+  case "$(cut -d' ' -f1 "$LINK_F" 2>/dev/null)" in
+    host-key-changed) printf '%s' ". The standby's SSH host key is not the one pinned here (cloud-init made new keys at a boot, or the VM was \
+rebuilt): the node's helper pins it again within 5 min (host/hook.sh); by hand, on this node: ./install.sh (or zradio-sync keys there, trust here)";;
+    host-key-unknown|auth) printf '%s' ". The pair is not paired as it should be: ./install.sh on a node pairs the two again";;
+  esac; }
+on_newer() { # on_newer <gen> <reason>: the standby answered REFUSED newer (ANSWER) — it holds what the set lacks, or a
+  # change this VM never got. The rule: the more recently updated copy is kept, and the radios move to it only when it
+  # has everything this VM's has. Ends the run.
+  local gen=$1 reason=$2 lacks mine fc out
+  lacks=$(zr_field "${ANSWER#REFUSED newer }" lacks); mine=$(changed_here)
+  if [[ "$lacks" =~ ^[0-9]+$ ]] && [ "$lacks" = 0 ] && [ "$mine" = no ]; then
+    log sync handover "gen=$gen reason=$reason — the standby's copy is the newer one and has everything this VM's has \
+(${ANSWER#REFUSED newer }): its Zigbee frame counter is raised above this one's, and the radios are handed to it; it syncs this VM next"
+    fc=$(zr_json "$OUTD/manifest.json" zigbee.frame_counter)
+    if [[ "$fc" =~ ^[0-9]{1,10}$ ]]; then
+      out=$(peer_ssh "$RAISE_TIMEOUT" "raise $fc" 2>/dev/null | tail -1) || true
+      case "$out" in RAISED*) ;; *)
+        write_pending "$gen" "the standby is newer; its counter raise failed" 0; rm -rf "$OUTD"
+        log sync loud "step=handover-raise gen=$gen — the standby's Zigbee frame counter could not be raised above $fc ($out): \
+no handover (its coordinator would be ignored by devices that heard this one); this VM keeps serving; tick tries again"; exit 1;; esac
+    fi
+    rm -rf "$OUTD"; rm -f "$PENDING"
+    if out=$("$SWITCH" --run --no-sync 2>&1); then
+      log sync handover "gen=$gen — the radios are with the peer now (zradio-switch): its newer copy serves; this VM is the standby"; exit 0
+    fi
+    log sync loud "step=handover gen=$gen — zradio-switch did not end clean: $(printf '%s' "$out" | grep -E '^FAIL' | head -1 | cut -c1-200); \
+tick tries again"; write_pending "$gen" "the standby is newer; the handover failed" 0; exit 1
+  fi
+  # the loud line leads with what a person does (a journal line is cut at ZR_LOG_MAX); the ids follow on their own line
+  local theirs=${ANSWER#REFUSED newer } counts ids say
+  counts=${theirs%% extra_ids=*}; ids=${theirs#"$counts"}; ids=${ids# }
+  say="both copies changed while apart (the standby: $counts; this VM: changed=$mine$([ "$mine" = no ] || echo " since $(changed_since)")) \
+— nothing is synced and nobody is switched: a person decides. To keep THIS VM's copy: zradio-sync drop-mine on $PEER. \
+To keep the standby's: zradio-switch --run --no-sync here, then zradio-sync drop-mine here"
+  rm -rf "$OUTD"; write_pending "$gen" "both copies changed; a person decides" 0
+  python3 -c 'import json, sys, time
+json.dump({"since_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "gen": sys.argv[2], "text": sys.argv[3], "ids": sys.argv[4]},
+          open(sys.argv[1], "w"), indent=1)' "$CONFLICT" "$gen" "$say" "$ids" 2>/dev/null || touch "$CONFLICT"
+  log sync conflict "gen=$gen reason=$reason — $say"
+  [ -z "$ids" ] || log sync note "gen=$gen conflict members: $ids (all of it: $CONFLICT, zradio-sync status)"
+  exit 1
+}
 cmd_run() {
   local only="" reason=manual rehearse=0
   while [ $# -gt 0 ]; do case "$1" in
@@ -537,8 +807,16 @@ cmd_run() {
   h=$(peer_ssh "$HELLO_TIMEOUT" hello 2>/dev/null | tail -1) || true
   case "$h" in HELLO\ *) ;; *)
     write_pending none "the standby did not answer" 0
-    log sync failed "step=hello reason=$reason — the standby ($PEER) did not answer: nothing was read, Home Assistant saw no pause; tick tries again"
+    log sync failed "step=hello reason=$reason$(lw=$(link_why); printf '%s' "${lw:+ $lw}") — the standby ($PEER) did not answer: nothing was read, Home Assistant saw no pause; tick tries again$(link_advice)"
     exit 1;; esac
+  # both copies changed while apart (an earlier run's answer): no read, no pause, until a person has decided — the
+  # standby's `drop-mine` (its hello says accept=yes), or a run a person asks for
+  if [ -f "$CONFLICT" ] && [ "$(zr_field "$h" accept)" != yes ] && [ "$reason" != manual ]; then
+    if [ $(( $(date +%s) - $(stat -c %Y "$CONFLICT") )) -ge "$CONFLICT_EVERY" ]; then
+      touch "$CONFLICT"; log sync conflict "reason=$reason — still waiting for a person: $(zr_json "$CONFLICT" text)"
+    else echo "the two copies changed while apart ($CONFLICT) — waiting for a person; nothing read"; fi
+    exit 1
+  fi
   if [ "$(zr_field "$h" serving)" = yes ] || [ "$(zr_field "$h" role)" = MASTER ]; then
     log sync failed "step=hello reason=$reason — the peer says it serves ($h): two actives; nothing read, nothing sent"; exit 1; fi
   # what can be synced: the kinds "synced" on both VMs with the same family
@@ -597,12 +875,14 @@ cmd_run() {
     tries=$((tries + 1))
     if send_set "$OUTD"; then
       syncpy sent "$LAST" "$gen" "$reason" "$PEER" "$PAUSE_S" "$(zr_since "$t0")" "$tries" "$ANSWER"
-      rm -rf "$OUTD"; rm -f "$PENDING"
+      rm -rf "$OUTD"; rm -f "$PENDING" "$CONFLICT"
+      # a change these sticks held from an earlier turn is on the standby now (this read came after it)
+      [ ! -e "$UNSYNCED" ] || { rm -f "$UNSYNCED"; log sync note "gen=$gen — the change this VM kept from an earlier turn is on the standby now"; }
       log sync ok "gen=$gen reason=$reason pause_s=$PAUSE_S total_s=$(zr_since "$t0") tries=$tries — the standby answered: $ANSWER"
       exit 0
     fi
     log sync retry "gen=$gen try=$tries — the standby answered: ${ANSWER:-nothing}"
-    case "$ANSWER" in REFUSED*) break;; esac   # a refusal does not change by asking again
+    case "$ANSWER" in "REFUSED newer "*) on_newer "$gen" "$reason";; REFUSED*) break;; esac   # a refusal does not change by asking again
   done
   log sync failed "step=apply gen=$gen reason=$reason tries=$tries — not confirmed by the standby (last answer: ${ANSWER:-nothing}); \
 the read set is kept, tick sends it again"
@@ -625,6 +905,7 @@ or pair the two again on the new one"
   if zr_serving; then zr_holds_vip; [ $? != 1 ] || "$SERVE" hush || true; fi
   if is_active; then
     local h mine
+    rm -f "$ACCEPT"           # drop-mine's permission is a standby's: a VM that serves gives nothing up
     [ -n "$(synced_here)" ] || { echo "no radio on this VM is at level 'synced' — nothing to sync"; exit 0; }
     h=$(peer_ssh "$HELLO_TIMEOUT" hello 2>/dev/null | tail -1) || true
     case "$h" in HELLO\ *) ;; *)
@@ -632,11 +913,14 @@ or pair the two again on the new one"
       if [ -f "$OUTD/manifest.json" ] && [ $(( $(date +%s) - $(stat -c %Y "$OUTD/manifest.json") )) -ge "$KEEP_S" ]; then
         rm -rf "$OUTD"; log sync note "the standby ($PEER) has not answered for $((KEEP_S / 3600)) h: the kept read set is removed (the next sync reads again)"
       fi
-      [ -f "$PENDING" ] && log sync waiting "the standby ($PEER) does not answer and a sync is pending since $(zr_json "$PENDING" since_utc)"; exit 0;; esac
+      [ -f "$PENDING" ] && log sync waiting "the standby ($PEER) does not answer and a sync is pending since $(zr_json "$PENDING" since_utc)$(lw=$(link_why); printf '%s' "${lw:+ $lw}")"; exit 0;; esac
     mine=$(zr_json "$LAST" gen)
     # ELECTION=act: a standby that holds this VM's last sync with an OLDER term (Home Assistant connected after that
     # read, and the term went up) would count as behind if it had to take over: one more sync carries the term
     local behind=0; [ "$ELECTION" != act ] || [ "$ZR_USED" != yes ] || [[ ! "$(zr_field "$h" term)" =~ ^[0-9]{1,9}$ ]] || [ "$(zr_field "$h" term)" -ge "$ZR_TERM" ] || behind=1
+    # a conflict waits for a person (the run says so, every 6 h); a standby that gave its copy up (accept=yes) is
+    # synced now, without the pending mark's back-off: a person has just decided
+    if [ -f "$CONFLICT" ] || [ "$(zr_field "$h" accept)" = yes ]; then exec "$SELFCMD" run --reason catch-up; fi
     if [ -f "$PENDING" ] || [ "$(zr_field "$h" dirty)" = yes ] || [ -z "$mine" ] || [ "$(zr_field "$h" gen)" != "$mine" ] || [ $behind = 1 ]; then
       if [ -f "$PENDING" ] && ! may_retry; then echo "a sync is pending (attempt $(zr_json "$PENDING" attempts)) — the next try waits its turn"; exit 0; fi
       exec "$SELFCMD" run --reason catch-up
@@ -650,6 +934,7 @@ or pair the two again on the new one"
     echo "between roles (ser2net $(zr_serving && echo active || echo 'not active'), $(zr_role)) — nothing else done"; exit 0
   fi
   { [ -e "$OUTD" ] || [ -f "$PENDING" ]; } && { drop_out; echo "a read set / pending mark from an earlier turn as the active: dropped"; }
+  [ ! -f "$CONFLICT" ] || { rm -f "$CONFLICT"; echo "a conflict record from an earlier turn as the active: dropped (the active now keeps its own)"; }
   # an applying mark that no write holds (a write that was killed; /run: this boot's): it would keep this VM from
   # ever writing again or being hushed
   if [ -e "$APPLYING" ] && ( exec 8>"$RUN/sync-in.lock" && flock -n 8 ) 2>/dev/null; then
@@ -747,6 +1032,22 @@ cmd_keys() {
   fi
   printf 'SYNCKEY %s\n' "$(cut -d' ' -f1,2 < "$KEYF.pub")"
   printf 'HOSTKEY %s\n' "$(cut -d' ' -f1,2 < "$HOSTKEY")"
+  printf 'SELF %s\n' "$SELF"
+  printf 'PEER %s\n' "${PEER:--}"
+}
+cmd_link_status() { # one hello now: LINK ok, or LINK <why> — and the key pinned for the peer (the node's helper compares it)
+  local h; zr_need_root
+  h=$(peer_ssh "$HELLO_TIMEOUT" hello 2>/dev/null | tail -1) || true
+  case "$h" in HELLO\ *) echo "LINK ok peer=$PEER"; return 0;; esac
+  printf 'LINK %s peer=%s pinned=%s\n' "$(cut -d' ' -f1 "$LINK_F" 2>/dev/null || echo no-answer)" "$PEER" \
+    "$(awk -v p="$PEER" '$1 == p { print $2 "_" $3; exit }' "$KNOWN" 2>/dev/null)"
+}
+cmd_drop_mine() { # this VM's own copy given up: the next set from the active is written over it
+  zr_need_root
+  if zr_master_or_serving; then echo "REFUSED this VM serves: hand the radios over first (zradio-switch --run --no-sync), then drop-mine here"; exit 1; fi
+  mkdir -p "$STATE"; rm -f "$SEEN_F" "$UNSYNCED"; date -u +%Y-%m-%dT%H:%M:%SZ > "$ACCEPT"
+  log sync drop-mine "this VM's own copy is given up: its change marks are gone, and the next set from the active is written over its sticks \
+without the newer-copy check (once, within $((ACCEPT_MAX / 3600)) h)"
 }
 cmd_trust() {
   local sk="" hk="" peer=$PEER
@@ -769,6 +1070,10 @@ cmd_status() {
   hello_line
   for f in "$LAST" "$SYNCED" "$PENDING"; do [ -f "$f" ] && { echo "-- $f"; cat "$f"; echo; }; done
   [ -e "$DIRTY" ] && echo "-- $DIRTY: a set was not written to the end — this VM does not serve until one is"
+  [ "$(changed_here)" = no ] || echo "-- a device change these sticks hold that the peer may lack, since $(changed_since) ($SEEN_F / $UNSYNCED)"
+  [ -f "$CONFLICT" ] && { echo "-- $CONFLICT: both copies changed while apart — a person decides"; cat "$CONFLICT"; echo; }
+  accept_ok && echo "-- $ACCEPT: drop-mine — the next set is written over this VM's own copy"
+  [ -f "$LINK_F" ] && echo "-- the link to the peer, last look: $(cat "$LINK_F")"
   [ -e "$OUTD/manifest.json" ] && echo "-- a read set waits under $OUTD (gen $(zr_json "$OUTD/manifest.json" gen))"
   exit 0
 }
@@ -784,7 +1089,9 @@ case "$MODE" in
   reapply) cmd_reapply;;
   hello) hello_line;;
   beat) cmd_beat "${1:-}";;
-  peer-hello) zr_need_root; peer_ssh "$HELLO_TIMEOUT" hello;;
+  peer-hello) zr_need_root; peer_ssh "$HELLO_TIMEOUT" hello || { r=$?; [ -z "$PEER" ] || echo "zradio-sync: the peer did not answer: $(link_why)" >&2; exit $r; };;
+  link-status) cmd_link_status;;
+  drop-mine) cmd_drop_mine;;
   peer-poke) zr_need_root; peer_ssh "$HELLO_TIMEOUT" poke;;
   peer-yield) zr_need_root; peer_ssh "$YIELD_TIMEOUT" "yield $ZR_TERM $ZR_USED";;
   self-raise) cmd_self_raise "$@";;
@@ -798,7 +1105,11 @@ case "$MODE" in
       poke) if ! is_active; then echo "IGNORED this VM does not serve"
             else "$SYSTEMCTL" start --no-block zradio-sync-tick.service && echo "POKED the tick runs now"; fi;;
       yield\ *) read -r _ yt yu _ <<<"$SSH_ORIGINAL_COMMAND"; cmd_yield "$yt" "$yu";;
-      *) echo "REFUSED: this key runs hello, receive, poke or yield, nothing else" >&2; exit 1;;
+      raise\ *) read -r _ above _ <<<"$SSH_ORIGINAL_COMMAND"   # the active hands over to this newer copy: its counter first
+        [[ "${above:-}" =~ ^[0-9]{1,10}$ ]] || { echo "REFUSED raise wants a number"; exit 1; }
+        if out=$(cmd_self_raise --above "$above" 2>&1); then echo "RAISED $(printf '%s' "$out" | tail -1 | cut -c1-160)"; exit 0; fi
+        echo "FAILED raise: $(printf '%s' "$out" | tail -1 | cut -c1-160)"; exit 1;;
+      *) echo "REFUSED: this key runs hello, receive, poke, yield or raise, nothing else" >&2; exit 1;;
     esac;;
-  *) echo "usage: zradio-sync run|tick|reapply|hello|beat|peer-hello|peer-poke|peer-yield|self-raise|status|keys|trust|serve-ssh (--help)" >&2; exit 2;;
+  *) echo "usage: zradio-sync run|tick|reapply|hello|beat|peer-hello|peer-poke|peer-yield|self-raise|status|keys|trust|link-status|drop-mine|serve-ssh (--help)" >&2; exit 2;;
 esac

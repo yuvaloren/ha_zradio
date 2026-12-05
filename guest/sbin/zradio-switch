@@ -2,7 +2,9 @@
 # zradio-switch — the planned switch of the radio pair: this VM (the active) hands the radios to the standby. Runs
 # INSIDE the ACTIVE radio VM as root; /usr/local/sbin/zradio-switch. Report mode unless --run.
 #
-#   zradio-switch [--run] [--sync]
+#   zradio-switch [--run] [--sync | --no-sync]
+#                                   --no-sync: no sync first, whatever the standby holds — the standby's copy is the one
+#                                   to keep (zradio-sync's handover to a newer copy; a person resolving a conflict)
 #   zradio-switch --run --yield     called by zradio-sync when a more advanced peer asks for the radios (docs/DESIGN.md,
 #                                   "Who serves when it is not obvious"): no sync first (this VM's copy is the older
 #                                   one), and this VM is marked outdated and held — before keepalived runs here again —
@@ -11,8 +13,9 @@
 # Steps with --run:
 #   0. checks: this VM serves (ser2net active, keepalived's last word MASTER); the standby answers hello as BACKUP, not
 #      serving, not dirty, not applying, and not held by the election's gate (wait).
-#   1. the standby's copy: when it does not hold this VM's last sync (or --sync), one `zradio-sync run --reason switch`
-#      first — that sync is its own short pause for Home Assistant; a standby that holds the last sync is taken as it is.
+#   1. the standby's copy: when it does not hold this VM's last sync, or a device was added or removed here since it
+#      (change-seen, unsynced-change), or --sync: one `zradio-sync run --reason switch` first — that sync is its own
+#      short pause for Home Assistant; a standby that holds the last sync is taken as it is. Never with --no-sync.
 #   2. systemctl stop keepalived here: its last advert has priority 0, the standby takes the floating address at once
 #      and serves (its receiver on, ser2net); this VM's serving stops with keepalived (the unit's ExecStopPost) and its
 #      sticks go silent.
@@ -25,8 +28,8 @@
 # [V reference pair 2026-11-11: Home Assistant's Z-Wave back after 1.3 s, Zigbee after 7 s.]
 # Journal lines: `zradio: event=switch result=…`. Tests: tests/t-switch.sh. Env: ZRADIO_SWITCH_*.
 set -uo pipefail
-DO=0 SYNC=0 YIELD=0
-while [ $# -gt 0 ]; do case "$1" in --run) DO=1; shift;; --sync) SYNC=1; shift;; --yield) YIELD=1; shift;;
+DO=0 SYNC=0 YIELD=0 NOSYNC=0
+while [ $# -gt 0 ]; do case "$1" in --run) DO=1; shift;; --sync) SYNC=1; shift;; --yield) YIELD=1; shift;; --no-sync) NOSYNC=1; shift;;
   -h|--help) sed -n '2,/^set -uo pipefail$/{/^set -uo pipefail$/!p}' "$0"; exit 0;; *) echo "unknown arg: $1" >&2; exit 2;; esac; done
 LIB=${ZRADIO_LIB:-$(cd "$(dirname "$0")/../lib" 2>/dev/null && pwd)}; [ -r "$LIB/zradio-common.sh" ] || LIB=/usr/local/lib/zradio
 # shellcheck source=../lib/zradio-common.sh
@@ -62,8 +65,11 @@ MINE=$(zr_json "$STATE/last-sync.json" gen)
 THEIRS=$(zr_field "${H:-}" gen)
 NEED_SYNC=0
 PEER_TERM=$(zr_field "${H:-}" term); PEER_FLOOR=$(zr_field "${H:-}" zbfloor)
-if [ $YIELD = 1 ]; then ok "--yield: the peer holds the newer networks: no sync from here"
+if [ $SYNC = 1 ] && [ $NOSYNC = 1 ]; then bad "--sync and --no-sync: one or the other"
+elif [ $YIELD = 1 ]; then ok "--yield: the peer holds the newer networks: no sync from here"
+elif [ $NOSYNC = 1 ]; then ok "--no-sync: the standby's copy is taken as it is, whatever it holds"
 elif [ $SYNC = 1 ]; then NEED_SYNC=1; ok "--sync: one sync before the switch"
+elif [ -e "$SEEN_F" ] || [ -e "$UNSYNCED" ]; then NEED_SYNC=1; ok "a device was added or removed here since the last sync: one sync first"
 elif [ -n "$MINE" ] && [ "$MINE" = "$THEIRS" ]; then ok "the standby holds this VM's last sync ($MINE): taken as it is"
 else NEED_SYNC=1; ok "the standby holds '${THEIRS:-nothing}', this VM's last sync is '${MINE:-none}': one sync first"; fi
 echo "== checks: $FAILS FAIL =="

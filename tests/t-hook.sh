@@ -45,18 +45,50 @@ esac
 SH
   chmod +x "$d/bin/systemctl"
   fake "$d/bin" systemd-run "echo \"systemd-run \$*\" >> '$d/calls'; [ ! -e '$d/no-systemd-run' ] || exit 1; : > '$d/helper-active'"
-  # qm status <id>; qm guest exec <id> --timeout 20 -- <command> <mode>: the guest's answer is <dir>/guest-<mode> (none: no answer)
+  # qm status <id>; qm guest exec <id> --timeout 20 -- <command> <mode>: the guest's answer is <dir>/guest-<mode> (none: no
+  # answer). The helper's look, `-- /bin/sh -c <script>`, gets @@power + guest-power-wanted and @@link + guest-link-status, as
+  # its script asks them (neither file: no answer). `zradio-sync trust` in the VM: with <dir>/trust-fixes, the link works after.
   cat > "$d/bin/qm" <<SH
 #!/usr/bin/env bash
 echo "qm \$*" >> "$d/calls"
 case "\$1" in
   status) grep -qx "\$2" "$d/running" && echo 'status: running' || echo 'status: stopped';;
-  guest) m="\${*: -1}"; [ -f "$d/guest-\$m" ] || exit 1
+  guest) while [ "\$1" != -- ]; do shift; done; shift
+    if [ "\$1" = /bin/sh ]; then
+      out=""; any=0
+      case "\$3" in *power-wanted*) [ -f "$d/guest-power-wanted" ] && any=1; out="\$out@@power"\$'\n'"\$(cat "$d/guest-power-wanted" 2>/dev/null)"\$'\n';; esac
+      case "\$3" in *link-status*) [ -f "$d/guest-link-status" ] && any=1; out="\$out@@link"\$'\n'"\$(cat "$d/guest-link-status" 2>/dev/null)"\$'\n';; esac
+      [ \$any = 1 ] || exit 1
+      printf '%s' "\$out" > "$d/guest-look"; m=look
+    else m="\$2"; fi
+    [ "\$m" != trust ] || { [ ! -f "$d/trust-fixes" ] || echo "LINK ok peer=10.99.0.8" > "$d/guest-link-status"; : > "$d/guest-trust"; }
+    [ -f "$d/guest-\$m" ] || exit 1
     python3 -c 'import json, sys; print(json.dumps({"exitcode": 0, "exited": 1, "out-data": open(sys.argv[1]).read()}))' "$d/guest-\$m";;
 esac
 SH
   chmod +x "$d/bin/qm"
-  fake "$d/bin" pvesh "echo \"pvesh \$*\" >> '$d/calls'; cat '$d/usbmap.json'"
+  # pvesh: the USB mappings, the cluster's VMs (<dir>/resources.json), and the guest agent of a VM on any node — its
+  # answer to `zradio-sync <mode>` is <dir>/peer-<vmid>-<mode> (none: the script fails); peer-<vmid>-down: no agent
+  cat > "$d/bin/pvesh" <<SH
+#!/usr/bin/env python3
+import json, os, re, sys
+d = "$d"; a = sys.argv[1:]
+open(d + "/calls", "a").write("pvesh " + " ".join(a) + "\\n")
+def opt(k): return a[a.index(k) + 1] if k in a else ""
+if a[1] == "/cluster/mapping/usb": sys.stdout.write(open(d + "/usbmap.json").read()); sys.exit(0)
+if a[1] == "/cluster/resources": sys.stdout.write(open(d + "/resources.json").read() if os.path.exists(d + "/resources.json") else "[]"); sys.exit(0)
+m = re.match(r"^/nodes/([^/]+)/qemu/(\\d+)/agent/(exec|exec-status)$", a[1])
+if not m: sys.exit(2)
+vmid = m.group(2); os.makedirs(d + "/execs", exist_ok=True)
+if m.group(3) == "exec-status": sys.stdout.write(open(d + "/execs/" + opt("--pid")).read()); sys.exit(0)
+if os.path.exists("%s/peer-%s-down" % (d, vmid)): print("QEMU guest agent is not running", file=sys.stderr); sys.exit(255)
+script = opt("--input-data"); w = script.split()
+mode = w[1] if len(w) > 1 and w[0].endswith("zradio-sync") else "?"
+f = "%s/peer-%s-%s" % (d, vmid, mode)
+r = {"exited": 1, "exitcode": 0, "out-data": open(f).read()} if os.path.exists(f) else {"exited": 1, "exitcode": 1, "out-data": ""}
+pid = str(len(os.listdir(d + "/execs")) + 1); json.dump(r, open(d + "/execs/" + pid, "w")); print(json.dumps({"pid": int(pid)}))
+SH
+  chmod +x "$d/bin/pvesh"
   echo '[{"id":"zradio-10c4ea70","map":["node=nodea,id=10c4:ea70","node=nodeb,id=10c4:ea70,path=2-1"]},{"id":"zradio-10c4ea60","map":["node=nodea,id=10c4:ea60"]}]' > "$d/usbmap.json"
   printf '%s\n' "name: zradio1" "usb0: mapping=zradio-10c4ea70" "usb1: mapping=zradio-10c4ea60" "hookscript: local:snippets/zradio-hook.sh" "" "[before-update]" "usb2: host=0557:9241" > "$d/pve/nodes/nodea/qemu-server/100.conf"
   cp "$HOOK" "$d/snip/zradio-hook.sh"
@@ -127,7 +159,7 @@ check "the node is shutting down: the ports stay on (the sticks are there at its
 world "$T/r"; power "$T/r" "POWER_PORTS=1-3:2 2-4:2"; other "$T/r" zradio1b "usb0: mapping=zradio-10c4ea60"; echo 9001 > "$T/r/running"; hook "$T/r" 100 post-stop
 check "another running VM has one of the sticks (a backup that started a stopped copy and stops it again): the ports stay on" bash -c '[ "$2" = 0 ] && [ "$(ports "$1")" = 00 ] && grep -q "result=left-on vm=zradio1 phase=post-stop other=zradio1b" "$1/journal"' _ "$T/r" "$RC"
 world "$T/s"; hook "$T/s" 100 post-stop
-check "no stick power: nothing is switched, and Proxmox is asked nothing" bash -c '[ "$2" = 0 ] && [ "$(ports "$1")" = 00 ] && [ ! -s "$1/journal" ] && [ ! -s "$1/calls" ]' _ "$T/s" "$RC"
+check "no stick power: the helper is stopped, nothing is switched, and Proxmox is asked nothing" bash -c '[ "$2" = 0 ] && [ "$(ports "$1")" = 00 ] && [ ! -s "$1/journal" ] && [ "$(cat "$1/calls")" = "systemctl stop zradio-heal-100.service" ]' _ "$T/s" "$RC"
 world "$T/t"; power "$T/t" "POWER_PORTS=1-3:2 9-9:1"; hook "$T/t" 100 post-stop
 check "a port that cannot be switched: said in the journal, the others are off, and the stop is not failed over it" bash -c '[ "$2" = 0 ] && [ "$(cat "$1/sys/1-3:1.0/1-3-port2/disable")" = 1 ] && grep -q "result=fail vm=zradio1 phase=post-stop" "$1/journal"' _ "$T/t" "$RC"
 
@@ -157,7 +189,9 @@ check "…once: a second post-start finds it running" bash -c '[ "$(grep -c "^sy
 hook "$T/y" 100 post-stop
 check "post-stop: the helper is stopped, and the ports go off" bash -c 'grep -qx "systemctl stop zradio-heal-100.service" "$1/calls" && [ "$(ports "$1")" = 11 ]' _ "$T/y"
 world "$T/z"; hostvm "$T/z"; hook "$T/z" 100 post-start
-check "post-start without stick power: no helper (it would have nothing to switch), nothing read" bash -c '[ "$2" = 0 ] && [ ! -s "$1/calls" ] && [ ! -s "$1/journal" ]' _ "$T/z" "$RC"
+check "post-start without stick power: the helper all the same (the sync link), and the USB side is not read" bash -c '[ "$2" = 0 ] && grep -q "^systemd-run --quiet --collect --unit zradio-heal-100 " "$1/calls" && ! grep -q "^pvesh" "$1/calls" && grep -qx "event=hook result=ok vm=zradio1 phase=post-start helper=zradio-heal-100" "$1/journal"' _ "$T/z" "$RC"
+hook "$T/z" 100 post-stop
+check "…post-stop: the helper is stopped, no port is touched" bash -c 'grep -qx "systemctl stop zradio-heal-100.service" "$1/calls" && [ "$(ports "$1")" = 00 ]' _ "$T/z"
 world "$T/z2"; hostvm "$T/z2"; power "$T/z2" "POWER_PORTS=1-3:2 2-4:2"; : > "$T/z2/no-systemd-run"; hook "$T/z2" 100 post-start
 check "the helper does not start: said, and the start is not failed over it" bash -c '[ "$2" = 0 ] && grep -q "the helper zradio-heal-100 did not start" "$1/out" && grep -q "result=fail .*helper=not-started" "$1/journal"' _ "$T/z2" "$RC"
 
@@ -178,8 +212,8 @@ helper "$T/h5" "HEAL_GAP=0" "HEAL_MAX=2"; asks "$T/h5"; heal "$T/h5"; heal "$T/h
 check "HEAL_MAX cycles in 24 hours, then no more: capped, said once" bash -c '[ "$(grep -c "result=cycled" "$1/journal")" = 2 ] && [ "$(grep -c "result=capped" "$1/journal")" = 1 ] && grep -q "result=capped .*cycles_24h=2" "$1/journal"' _ "$T/h5"
 helper "$T/h5b" "HEAL_GAP=0"; asks "$T/h5b"; for _ in 1 2 3 4 5; do heal "$T/h5b"; done
 check "…three a day where the conf says nothing" bash -c '[ "$(grep -c "result=cycled" "$1/journal")" = 3 ]' _ "$T/h5b"
-helper "$T/h5c"; asks "$T/h5c"; mkdir -p "$T/h5c/run"; echo $(( $(date +%s) - 899 )) > "$T/h5c/run/100.cycles"; heal "$T/h5c"
-check "…and 15 minutes apart: a cycle 899 s ago holds the next one back" bash -c '! grep -q "result=cycled" "$1/journal" && [ "$(ports "$1")" = 00 ] && ! grep -q "^sleep 3" "$1/calls"' _ "$T/h5c"
+helper "$T/h5c"; asks "$T/h5c"; mkdir -p "$T/h5c/run"; echo $(( $(date +%s) - 890 )) > "$T/h5c/run/100.cycles"; heal "$T/h5c"
+check "…and 15 minutes apart: a cycle 890 s ago holds the next one back" bash -c '! grep -q "result=cycled" "$1/journal" && [ "$(ports "$1")" = 00 ] && ! grep -q "^sleep 3" "$1/calls"' _ "$T/h5c"
 echo $(( $(date +%s) - 901 )) > "$T/h5c/run/100.cycles"; heal "$T/h5c"
 check "…one 901 s ago does not" bash -c 'grep -q "result=cycled .*cycles_24h=2" "$1/journal"' _ "$T/h5c"
 helper "$T/h6" "HEAL_MAX=1"; asks "$T/h6"; mkdir -p "$T/h6/run"; echo $(( $(date +%s) - 90000 )) > "$T/h6/run/100.cycles"; heal "$T/h6"
@@ -195,5 +229,48 @@ check "…and a pid file whose process is gone (a QEMU that died): the same" bas
 helper "$T/h9"; asks "$T/h9"; looping "$T/h9"; heal "$T/h9" heal
 check "…while it runs: a look, 5 minutes, and again; it ends with the VM" bash -c '[ "$2" = 0 ] && [ "$(grep -c "power-wanted" "$1/calls")" = 1 ] && grep -qx "sleep 300" "$1/calls"' _ "$T/h9" "$RC"
 helper "$T/h10"; echo "NO" > "$T/h10/guest-power-wanted"; looping "$T/h10"; heal "$T/h10" heal
-check "…and a look that finds nothing to do costs the node one qm, the question to the VM: no qm status (every qm is a second of CPU)" bash -c '[ "$2" = 0 ] && [ "$(grep -c "^qm " "$1/calls")" = 1 ] && grep -q "^qm guest exec 100 .*power-wanted" "$1/calls"' _ "$T/h10" "$RC"
+check "…and a look that finds nothing to do costs the node one qm, both questions to the VM in it: no qm status (every qm is a second of CPU)" bash -c '[ "$2" = 0 ] && [ "$(grep -c "^qm " "$1/calls")" = 1 ] && grep -q "^qm guest exec 100 --timeout 20 -- /bin/sh -c echo @@power; /usr/local/sbin/zradio-serve power-wanted 2>/dev/null; echo @@link; /usr/local/sbin/zradio-sync link-status 2>/dev/null; true$" "$1/calls"' _ "$T/h10" "$RC"
+
+echo "-- the helper's look at the sync link: a peer whose host key changed is paired again, with the keys each VM gives of itself"
+KZ1S="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISyncKeyOfZradio1xxxxxxxxxxxxxxxxxxxxxxxxxxxxx"; KZ1H="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostKeyOfZradio1xxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+KZ2S="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISyncKeyOfZradio2xxxxxxxxxxxxxxxxxxxxxxxxxxxxx"; KZ2H="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostKeyOfZradio2NEWxxxxxxxxxxxxxxxxxxxxxxxxxx"
+linked() { # linked <dir> [conf lines…]: zradio1 (100, nodea) runs without stick power; zradio2 (101, nodeb) runs; haos too
+  world "$1"; hostvm "$1"; power "$1" "${@:2}"; echo 100 > "$1/running"; mkdir -p "$1/qrun"; echo $$ > "$1/qrun/100.pid"
+  echo 'LINK host-key-changed peer=10.99.0.8 pinned=ssh-ed25519_AAAAC3NzaC1lZDI1NTE5AAAAIOLD' > "$1/guest-link-status"
+  printf 'SYNCKEY %s\nHOSTKEY %s\nSELF 10.99.0.7\nPEER 10.99.0.8\n' "$KZ1S" "$KZ1H" > "$1/guest-keys"
+  printf 'SYNCKEY %s\nHOSTKEY %s\nSELF 10.99.0.8\nPEER 10.99.0.7\n' "$KZ2S" "$KZ2H" > "$1/peer-101-keys"; echo trusted > "$1/peer-101-trust"
+  : > "$1/trust-fixes"
+  echo '[{"type":"qemu","vmid":100,"node":"nodea","name":"zradio1","status":"running","tags":"zradio"},{"type":"qemu","vmid":102,"node":"nodea","name":"haos","status":"running","tags":"ha"},{"type":"qemu","vmid":101,"node":"nodeb","name":"zradio2","status":"running","tags":"zradio"},{"type":"lxc","vmid":200,"node":"nodea","name":"ct","status":"running"}]' > "$1/resources.json"; }
+export -f linked 2>/dev/null || true
+linked "$T/l0"; echo "LINK ok peer=10.99.0.8" > "$T/l0/guest-link-status"; heal "$T/l0"
+check "the link works: one qm (the link asked alone — no stick power), nothing else, nothing said" bash -c '[ "$2" = 0 ] && [ "$(grep -c . "$1/calls")" = 1 ] && grep -q "^qm guest exec 100 --timeout 20 -- /bin/sh -c echo @@link; /usr/local/sbin/zradio-sync link-status 2>/dev/null; true$" "$1/calls" && [ ! -s "$1/journal" ]' _ "$T/l0" "$RC"
+linked "$T/l1"; heal "$T/l1"
+check "host-key-changed: the peer is the running zradio VM whose keys say SELF 10.99.0.8 — asked through the cluster API (its node)" bash -c 'grep -q "^pvesh create /nodes/nodeb/qemu/101/agent/exec --command bash --input-data /usr/local/sbin/zradio-sync keys" "$1/calls" && ! grep -q "qemu/102/" "$1/calls"' _ "$T/l1"
+check "…this VM trusts the peer's keys, as the peer gave them" bash -c 'grep -qF "qm guest exec 100 --timeout 20 -- /usr/local/sbin/zradio-sync trust --sync-key $2 --host-key $3 --peer 10.99.0.8" "$1/calls"' _ "$T/l1" "$KZ2S" "$KZ2H"
+check "…the peer trusts this VM's, in it" bash -c 'grep -qF "pvesh create /nodes/nodeb/qemu/101/agent/exec --command bash --input-data /usr/local/sbin/zradio-sync trust --sync-key '"'"'$2'"'"' --host-key '"'"'$3'"'"' --peer '"'"'10.99.0.7'"'"'" "$1/calls"' _ "$T/l1" "$KZ1S" "$KZ1H"
+check "…the link asked again, it works: repinned in the journal, with the peer VM and the new host key's start" bash -c 'grep -q "^event=hook result=repinned vm=zradio1 phase=heal-once why=host-key-changed peer=10.99.0.8 peer_vm=zradio2 — the two VMs are paired again .*through Proxmox (host key AAAAC3NzaC1lZDI1" "$1/journal" && [ "$(grep -c "link-status" "$1/calls")" = 2 ]' _ "$T/l1"
+heal "$T/l1"
+check "…the next look: the link works, nothing more" bash -c '[ "$(grep -c "zradio-sync keys" "$1/calls")" = 2 ] && [ "$(grep -c "result=repinned" "$1/journal")" = 1 ]' _ "$T/l1"
+linked "$T/l2"; echo 'LINK auth peer=10.99.0.8 pinned=x' > "$T/l2/guest-link-status"; heal "$T/l2"
+check "auth (the peer refuses this VM's sync key): paired again the same way" bash -c 'grep -q "result=repinned .*why=auth" "$1/journal"' _ "$T/l2"
+linked "$T/l3"; sed -i 's/^PEER .*/PEER 10.99.0.9/' "$T/l3/peer-101-keys"; heal "$T/l3"; heal "$T/l3"
+check "the peer VM names another VM as its peer: not paired, said ONCE over two looks, nothing trusted anywhere" bash -c '[ "$(grep -c "result=repin-refused .*zradio2 (10.99.0.8) names 10.99.0.9 as its peer, not this VM (10.99.0.7)" "$1/journal")" = 1 ] && ! grep -q "trust" "$1/calls"' _ "$T/l3"
+linked "$T/l4"; sed -i 's/^SELF .*/SELF 10.99.0.18/' "$T/l4/peer-101-keys"; heal "$T/l4"
+check "no running zradio VM gives the peer's address: not paired (no-peer)" bash -c 'grep -q "result=repin-refused vm=zradio1 phase=heal-once why=host-key-changed peer=10.99.0.8 — no running radio VM (tag zradio) gives 10.99.0.8 as its address" "$1/journal" && ! grep -q "trust" "$1/calls"' _ "$T/l4"
+linked "$T/l5"; : > "$T/l5/peer-101-down"; heal "$T/l5"
+check "…the same when the peer's agent does not answer" bash -c 'grep -q "result=repin-refused .*no running radio VM" "$1/journal"' _ "$T/l5"
+linked "$T/l6"; rm -f "$T/l6/trust-fixes"; heal "$T/l6"
+check "paired, and the link still fails: said (still-broken), with what the link says" bash -c 'grep -q "result=repin-refused .*paired again, but the link still does not work: LINK host-key-changed" "$1/journal"' _ "$T/l6"
+linked "$T/l7"; sed -i 's/^HOSTKEY .*/HOSTKEY ssh-rsa AAAAB3Nza/' "$T/l7/peer-101-keys"; heal "$T/l7"
+check "a key that is not one ed25519 public key: not paired" bash -c 'grep -q "result=repin-refused .*not one ed25519 public key" "$1/journal" && ! grep -q "trust" "$1/calls"' _ "$T/l7"
+linked "$T/l8"; sed -i '/^SELF/d' "$T/l8/guest-keys"; heal "$T/l8"
+check "this VM's kit gives no SELF (a kit before 2026-12-05): not paired, said" bash -c 'grep -q "result=repin-refused .*says no SELF" "$1/journal"' _ "$T/l8"
+linked "$T/l9"; echo 'LINK timeout peer=10.99.0.8 pinned=x' > "$T/l9/guest-link-status"; heal "$T/l9"
+check "a link that fails for another reason (timeout, refused, unreachable: the peer or the network is down): nothing is paired, nothing asked" bash -c '! grep -qE "zradio-sync keys|^pvesh" "$1/calls" && [ ! -s "$1/journal" ]' _ "$T/l9"
+linked "$T/l10" "REPIN=0"; heal "$T/l10"
+check "REPIN=0 and no stick power: the helper asks the VM nothing" bash -c '[ ! -s "$1/calls" ]' _ "$T/l10"
+linked "$T/l11" "POWER_PORTS=1-3:2 2-4:2" "REPIN=0"; echo NO > "$T/l11/guest-power-wanted"; heal "$T/l11"
+check "REPIN=0 with stick power: only the power question" bash -c 'grep -q "^qm guest exec 100 --timeout 20 -- /bin/sh -c echo @@power; /usr/local/sbin/zradio-serve power-wanted 2>/dev/null; true$" "$1/calls" && ! grep -q link-status "$1/calls"' _ "$T/l11"
+linked "$T/l12" "POWER_PORTS=1-3:2 2-4:2"; asks "$T/l12"; heal "$T/l12"
+check "both in one look: re-paired AND the power cycled" bash -c 'grep -q "result=repinned" "$1/journal" && grep -q "result=cycled" "$1/journal"' _ "$T/l12"
 finish

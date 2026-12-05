@@ -138,6 +138,27 @@ check "SIGTERM in the middle of the read (zradio-sync's timeout): the NVM is clo
   bash -c '[ "$1" = 1 ] && [ ! -e "$2" ] && [ "$(tail -n 1 "$3")" = "zwave 0x2e 03" ] && grep -q "^   FAIL  Z-Wave on .*SIGTERM" "$4"' \
   _ "$RC" "$T/nvm4.bin" "$T/nv4.log" "$T/err"
 
+echo "-- --node-info: what the controller keeps of each node from its inclusion (zradio-sync's newer-copy check)"
+stick ni1 zwave "{\"home_id\": $HOME_ID, \"nodes\": [1, 2, 3, 5], \"node_info\": {\"5\": \"d3dc01041001\"}}"
+probe --zwave "$PORT" --node-info --json
+check "every node of the list asked (GetNodeProtocolInfo 0x41, one byte id), in order, after GetSerialApiInitData" \
+  eq "$(grep -oE '^zwave 0x(02|41) .*' "$T/ni1.log" | tr '\n' ';')" "zwave 0x02 ;zwave 0x41 01;zwave 0x41 02;zwave 0x41 03;zwave 0x41 05;"
+check "node_info: each node's six bytes as hex" eq "$(j zwave.node_info.5) $(j zwave.node_info.2) $RC" "d3dc01041001 d39c00040201 0"
+check "…said on the human line" bash -c 'grep -q "^   NOTE  Z-Wave: protocol info of 4 node(s) read$" "$1"' _ "$T/err"
+check "…and nothing but reads reached the stick" eq "$(zw_funcs ni1)" "0x02 0x07 0x09 0x0b 0x20 0x41 0xda "
+stick ni2 zwave "{\"home_id\": $HOME_ID, \"nodes\": [1, 2, 3], \"node_info_silent\": [3]}"
+probe --zwave "$PORT" --node-info --timeout 0.3 --json
+check "a node never answered: node_info_missing names it, the probe still ends 0 (the list itself was read)" \
+  eq "$RC $(j zwave.node_info_missing) $(python3 -c 'import json,sys; print(sorted(json.load(open(sys.argv[1]))["zwave"]["node_info"]))' "$T/out")" "0 [3] ['1', '2']"
+check "…said: 1 not" bash -c 'grep -q "protocol info of 2 node(s) read, 1 not" "$1"' _ "$T/err"
+probe --zwave "$PORT" --zigbee "$PORT" --node-info --wipe --expect-zwave-home-id 1 --expect-zigbee-ieee "$IEEE" --expect-zigbee-extpan "$EXTPAN"
+check "--node-info with --wipe: a usage error" bash -c '[ "$1" = 2 ] && grep -q "node-info goes with --zwave (and not with --wipe)" "$2"' _ "$RC" "$T/err"
+check "GetNodeProtocolInfo is a read the request path allows; HardReset still refused" python3 -B - "$PROBE" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("probe", sys.argv[1]); p = importlib.util.module_from_spec(spec); spec.loader.exec_module(p)
+sys.exit(not (0x41 in p.ZW_READ_ONLY and 0x42 not in p.ZW_READ_ONLY))
+PY
+
 echo "-- --wipe"
 probe --wipe --zwave tcp://127.0.0.1:1 --expect-zwave-home-id "$HOME_ID"
 check "a network port: a usage error (only a host could tell the live stick from its copy)" \
