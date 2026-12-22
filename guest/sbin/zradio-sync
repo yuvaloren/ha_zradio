@@ -205,6 +205,7 @@ syncpy() { # syncpy <mode> <args…>: one place for what is easier in Python; a 
   #   prep <dir> <bump>                     the received set checked; fetch.json + zha-backup-restore.json written.
   #                                         stdout "gen=… only=… term=… floor=… id=…"
   #   manifest <dir> <gen> <only> <reason> <pause_s> <name> <term>   the read set checked; manifest.json; stdout the ids
+  #                                         (+ " zigbee_not_carried=N:<ieee>,…" for backup devices a restore does not write)
   #   raise <dir> <above> <bump>            this VM's own backup with its counter raised; stdout "from=… to=…"
   #   applied <file> <gen> <only> <id> <secs>                         the standby's record (synced.json)
   #   sent <file> <gen> <reason> <peer> <pause_s> <total_s> <tries> <answer>   the active's record (last-sync.json)
@@ -250,11 +251,22 @@ def zigbee_network(j, what):
 
 def on_a_network(key, pan): return not set(key.lower()) <= {"0"} and pan not in ("ffff", "fffe")
 
-def zigbee_members(j):
-    """The devices a coordinator's backup knows, by IEEE address (zigpy's open coordinator backup: devices[].ieee_address)."""
+def zigbee_carried(dv):
+    """Does a restore write this device of an open coordinator backup onto the coordinator? zigpy (2.4.1) reads each
+    device as a child (is_child: true when the field is missing), an address and a link key; zigpy-znp (1.1.1)'s
+    write_network_info then writes the children and the devices with a link key, and nothing else. A device that is
+    neither (one that joined through a router and holds no link key of its own) is in the backup, and is not in the
+    coordinator's tables after a restore."""
+    return bool(dv.get("is_child", True)) or "link_key" in dv
+
+def zigbee_members(j, carried=True):
+    """The devices of a coordinator's backup (zigpy's open coordinator backup: devices[].ieee_address) that a restore
+    writes, by IEEE address; carried=False: the others. Only the carried ones are members: one that no sync can carry
+    would differ between the two copies after every write, a spurious conflict or handover (seen 2026-12-05)."""
     out = set()
     for dv in j.get("devices") or []:
-        a = str((dv or {}).get("ieee_address") or "").lower().replace(":", "")
+        if not isinstance(dv, dict) or zigbee_carried(dv) != carried: continue
+        a = str(dv.get("ieee_address") or "").lower().replace(":", "")
         if re.fullmatch(r"[0-9a-f]{16}", a): out.add(":".join(a[i:i + 2] for i in range(0, 16, 2)))
     return sorted(out)
 
@@ -330,7 +342,11 @@ def newer(sd, od, changed, since, basep=""):
         except (OSError, ValueError, AttributeError): j, ieee, pan = None, "", ""
         if not isinstance(j, dict) or not ieee: unread.append("zigbee")
         elif ":".join(ieee[i:i + 2] for i in range(0, 16, 2)) == m["zigbee"].get("ieee") and pan == str(m["zigbee"].get("pan_id")):
-            mine, theirs = set(zigbee_members(j)), set(bc.get("devices") or [])
+            # theirs: from the image itself (prep checked it against the manifest), as a restore of it writes —
+            # whatever the active's kit counted (one before 2026-12-05 counted every device in the backup)
+            try: theirs = set(zigbee_members(json.load(open(os.path.join(sd, "zha-backup.json")))))
+            except (OSError, ValueError, AttributeError): theirs = set(bc.get("devices") or [])
+            mine = set(zigbee_members(j))
             had = set((base.get("zigbee") or {}).get("devices") or [])
             extra += ["zigbee:" + k for k in sorted(mine - theirs - had)]
             lacks += ["zigbee:" + k for k in sorted(theirs - mine)]
@@ -398,7 +414,7 @@ def prep(d, bump):
 
 def manifest(d, gen, only, reason, pause, name, term):
     m = {"format": FORMAT, "gen": gen, "from": name, "reason": reason, "only": only, "pause_s": float(pause), "term": int(term)}
-    ident = []
+    ident, nc = [], []
     if only in ("", "zwave"):
         z = load(os.path.join(d, "zw-probe.json"), "the probe's JSON").get("zwave") or {}
         dump = z.get("nvm_dump") or {}; rf = z.get("rf") or {}
@@ -418,11 +434,14 @@ def manifest(d, gen, only, reason, pause, name, term):
         j = load(os.path.join(d, "zha-backup.json"), "zigpy's backup")
         ieee, pan, ch, key, fc = zigbee_network(j, "zigpy's backup")
         if not on_a_network(key, pan): bad("the coordinator is not on a network (blank key or PAN)")
+        nc = zigbee_members(j, carried=False)
         m["zigbee"] = {"ieee": ieee, "pan_id": pan, "channel": ch, "frame_counter": fc, "devices": len(j.get("devices") or []),
-                       "sha256": sha(d, "zha-backup.json"), "content": {"devices": zigbee_members(j)}}
+                       "sha256": sha(d, "zha-backup.json"), "content": {"devices": zigbee_members(j)}, "not_carried": nc}
         ident.append("zigbee=%s/%s/%d" % (ieee, pan, ch))
     write_private(os.path.join(d, "manifest.json"), m, indent=1)
-    print(",".join(ident))
+    # (devices in the backup that a restore does not write: no member, named on the read line so that they are seen)
+    print(",".join(ident) + (" zigbee_not_carried=%d:%s" % (len(nc), ",".join(nc[:6]) + (",+%d" % (len(nc) - 6) if len(nc) > 6 else ""))
+                             if nc else ""))
 
 def raise_own(d, above, bump):
     above, bump = int(above), int(bump)
@@ -815,7 +834,8 @@ cmd_run() {
     if [ $(( $(date +%s) - $(stat -c %Y "$CONFLICT") )) -ge "$CONFLICT_EVERY" ]; then
       touch "$CONFLICT"; log sync conflict "reason=$reason — still waiting for a person: $(zr_json "$CONFLICT" text)"
     else echo "the two copies changed while apart ($CONFLICT) — waiting for a person; nothing read"; fi
-    exit 1
+    exit 75     # (nothing done, by design: the units count 75 as no failure — the conflict was said loud already, and
+                # again every 6 h; a 1 here failed the tick at every look, and ops paged a crash loop, 2026-12-05)
   fi
   if [ "$(zr_field "$h" serving)" = yes ] || [ "$(zr_field "$h" role)" = MASTER ]; then
     log sync failed "step=hello reason=$reason — the peer says it serves ($h): two actives; nothing read, nothing sent"; exit 1; fi

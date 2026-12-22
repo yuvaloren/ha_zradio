@@ -208,8 +208,13 @@ was changed more recently is kept, and the radios move to it only when it has ev
 
 - Before a write, the standby reads its own sticks (never writes them): the Z-Wave nodes with the protocol info the
   controller keeps of each from its inclusion (`zradio-probe.py --node-info`), and the Zigbee devices in the
-  coordinator's backup. The set carries the same of the serving VM's sticks. A member the standby holds counts as its
-  own only when it is in neither the set nor what its sticks held right after its last write
+  coordinator's backup that a restore writes. zigpy's backup lists every device in the coordinator's tables, but its
+  restore (zigpy 2.4.1, zigpy-znp 1.1.1) writes only the coordinator's children and the devices with a link key of
+  their own: a device that is neither (one that joined through a router without a link key of its own) is no member,
+  since no sync can carry it; the read line names such devices (`zigbee_not_carried=N:…`). The set carries the same
+  of the serving VM's sticks (the standby counts its Zigbee members from the backup image in it, whatever the serving
+  VM's kit counted). A member the standby holds counts as its own only when it is in neither the set nor what its
+  sticks held right after its last write
   (`/var/lib/zradio/members-baseline.json`, read again after each write): a device the serving VM removed since is
   not the standby's. A standby that holds a member of its own, or keeps a device change it saw as the serving VM
   (`unsynced-change`), refuses the write:
@@ -225,7 +230,8 @@ was changed more recently is kept, and the radios move to it only when it has ev
   changed while apart (each holds something the other lacks, or this VM holds a change too): **conflict**. Nothing is
   synced, nobody is switched, and a person decides (`event=sync result=conflict`, loud, again every 6 hours, with
   the members on a `result=note` line and in `/var/lib/zradio/sync-conflict.json`). Until then the nightly sync and
-  the tick read nothing.
+  the tick read nothing, and end with exit code 75: the units count it as no failure (a conflict waits for a person;
+  it is no crash for an alert on failed units to page about).
 - A person decides with `zradio-sync drop-mine` on the VM whose copy goes: its marks are dropped and the next set is
   written over its sticks without the check (once, within 24 hours). On a VM that serves it is refused: to keep the
   standby's copy, `zradio-switch --run --no-sync` there first, then `drop-mine` on it. The tick syncs at once after
@@ -380,6 +386,10 @@ run ends with the address and the MAC to reserve.
 **Primary or standby, initially.** The primary's sticks are left alone. The standby is marked "not filled" and does
 not serve until the primary's first sync, whatever its sticks hold. A primary whose sticks hold no network is
 refused unless `--first` (a new house). The answer is used once: after the first sync the two VMs swap freely.
+A VM that joins one that serves the radios today is the standby, whatever the first one was at its own install
+(`zradio-sync hello` says `serving=yes`): the one that serves holds the networks. That is the case of a VM built
+again beside its peer; `--initial-role primary` is refused there. Only where the first VM does not serve does its
+initial role decide (the second is the other one).
 
 ### Options
 

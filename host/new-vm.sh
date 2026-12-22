@@ -10,7 +10,7 @@
 # nothing updates it, and the other node does not pair with it.
 HALF=$(printf '%s\n' "$VMS" | awk -v me="$NODE" '$3 == me && (";" $5 ";") ~ /;zradio-building;/ { printf "%s%s (%s)", s, $2, $1; s = ", " }')
 [ -z "$HALF" ] || die "$HALF on $NODE: a radio VM that an earlier run did not finish, or a drill (--no-usb). It is not updated and not built upon. Remove it, then this again: qm stop <id>; qm destroy <id> --purge; and its cloud-init file <name>-zradio.yaml in the snippets storage"
-PNODE="" PVMID="" PNAME="" P_ROLE="" P_ZWAVE="" P_ZIGBEE=""
+PNODE="" PVMID="" PNAME="" P_ROLE="" P_SERVES="" P_HOLDS="" P_ZWAVE="" P_ZIGBEE=""
 if [ $PAIR = 1 ] && [ $NOUSB = 0 ]; then
   if [ -n "$JOIN" ]; then C=$(printf '%s\n' "$VMS" | awk -v n="$JOIN" -v me="$NODE" '$2 == n && $3 != me')
     [ -n "$C" ] || die "--join '$JOIN': no VM of that name on another node of this cluster"
@@ -27,10 +27,10 @@ fi
 if [ -n "$PVMID" ]; then
   agent_up "$PNODE" "$PVMID" || die "$PNAME on $PNODE does not answer (its guest agent): start it first — this node's VM takes its addresses from it and is introduced to it. (--no-pair: do neither.)"
   # shellcheck disable=SC2016  # the script runs in the VM
-  PF=$(gx "$PNODE" "$PVMID" 20 'cat /etc/zradio/zradio.conf 2>/dev/null; echo; printf "INITIAL_ROLE=%s\n" "$(cat /var/lib/zradio/initial-role 2>/dev/null)"; sed -n "s/^\(ZWAVE\|ZIGBEE\)=/P_&/p" /etc/zradio/radios.conf 2>/dev/null') \
+  PF=$(gx "$PNODE" "$PVMID" 20 'cat /etc/zradio/zradio.conf 2>/dev/null; echo; printf "INITIAL_ROLE=%s\n" "$(cat /var/lib/zradio/initial-role 2>/dev/null)"; printf "SERVING=%s\n" "$(/usr/local/sbin/zradio-sync hello 2>/dev/null | tr " " "\n" | sed -n "s/^serving=//p" | tail -1)"; sed -n "s/^\(ZWAVE\|ZIGBEE\)=/P_&/p" /etc/zradio/radios.conf 2>/dev/null') \
     || die "could not read $PNAME's configuration through its guest agent"
   pf() { printf '%s\n' "$PF" | sed -n "s/^$1=//p" | tail -1 | tr -dc 'A-Za-z0-9./:_-'; }
-  P_SELF=$(pf SELF); P_PEER=$(pf PEER); P_ROLE=$(pf INITIAL_ROLE); P_ZWAVE=$(pf P_ZWAVE); P_ZIGBEE=$(pf P_ZIGBEE)
+  P_SELF=$(pf SELF); P_PEER=$(pf PEER); P_ROLE=$(pf INITIAL_ROLE); P_SERVES=$(pf SERVING); P_ZWAVE=$(pf P_ZWAVE); P_ZIGBEE=$(pf P_ZIGBEE)
   ip4 "$P_SELF" || die "$PNAME has no /etc/zradio/zradio.conf with SELF: the kit is not installed in it"
   [ -z "$P_PEER" ] || ip4 "$P_PEER" || die "$PNAME's /etc/zradio/zradio.conf names a PEER that is no address: '$P_PEER'"
   [ -n "$PEER" ] || PEER=$P_SELF
@@ -58,10 +58,19 @@ if [ -n "$PVMID" ]; then
     if [ "${pk% *}" = 0 ]; then [ -n "$GATEWAY" ] || GATEWAY=$(sed -n '/^\[/q; s/^ipconfig0:.*gw=\([0-9.]*\).*/\1/p' "$PC" | head -1)
     else [ -n "$PAIR_BRIDGE" ] || PAIR_BRIDGE=$(pbr "${pk% *}"); fi
   fi
-  case "$P_ROLE" in
-    primary) [ "${ROLE:-standby}" = standby ] || die "$PNAME was installed as the initial primary: this node's VM is the initial standby (two primaries would be two different sets of networks)"; ROLE=standby;;
-    standby) [ "${ROLE:-primary}" = primary ] || die "$PNAME was installed as the initial standby: this node's VM is the initial primary"; ROLE=primary;;
-  esac
+  # Who holds the house's networks today decides, not who held them on the day of the first install: the two swap. A
+  # VM that serves the radios holds them, so the VM that joins it is the standby and its sticks are overwritten (a VM
+  # built again beside the one that serves: a replaced node, a rebuild). Only where the first VM does not serve does
+  # its initial role say it.
+  if [ "$P_SERVES" = yes ]; then
+    [ "${ROLE:-standby}" = standby ] || die "$PNAME serves the radios today, so it holds the house's networks: this node's VM is the initial standby (two primaries would be two different sets of networks)"
+    ROLE=standby; P_HOLDS="serves the radios today"
+  else
+    case "$P_ROLE" in
+      primary) [ "${ROLE:-standby}" = standby ] || die "$PNAME was installed as the initial primary: this node's VM is the initial standby (two primaries would be two different sets of networks)"; ROLE=standby; P_HOLDS="is the initial primary";;
+      standby) [ "${ROLE:-primary}" = primary ] || die "$PNAME was installed as the initial standby and does not serve the radios: this node's VM is the initial primary"; ROLE=primary;;
+    esac
+  fi
 fi
 
 # ------------------------------------------------------------------------------- what is still missing: asked for
@@ -72,8 +81,8 @@ if [ $INTRO = 1 ]; then
   fi
   if [ -n "$PVMID" ]; then
     echo "   This VM joins $PNAME on $PNODE: its address $([ -n "$SELF" ] && echo "$SELF" || echo "comes from DHCP${BRIDGE:+ on $BRIDGE}"), $PNAME's is $PEER, the floating address ${VIP:-?}."
-    [ "$ROLE" != standby ] || echo "   $PNAME is the initial primary, so this node starts as the STANDBY: the sticks here WILL BE WIPED by the first sync."
-    [ "$ROLE" != primary ] || echo "   $PNAME is the initial standby, so this node starts as the PRIMARY: the sticks here hold your networks and stay as they are."
+    [ "$ROLE" != standby ] || echo "   $PNAME ${P_HOLDS:-is the initial primary}, so this node starts as the STANDBY: the sticks here WILL BE WIPED by the first sync."
+    [ "$ROLE" != primary ] || echo "   $PNAME is the initial standby and does not serve, so this node starts as the PRIMARY: the sticks here hold your networks and stay as they are."
   fi
 fi
 if [ -z "$ROLE" ] && [ $NOUSB = 0 ]; then                  # the one question nobody can answer for the user
@@ -205,7 +214,7 @@ echo "== 0. checks ($NODE; $([ $RUN = 1 ] && echo RUN || echo "report only: noth
 ok "the sticks the kit knows: $TABLE_SAID"
 case "$ROLE" in
   primary) ok "this node starts as the PRIMARY: $([ $FIRST = 1 ] && echo "a new house — its sticks hold no network yet, Home Assistant forms it" || echo "its sticks hold your networks and stay as they are (the installer in the VM checks that they do)")";;
-  standby) [ $NOUSB = 1 ] || warn "this node starts as the STANDBY: its sticks WILL BE OVERWRITTEN with the primary's networks at the first sync, whatever they hold now; the VM does not serve before that";;
+  standby) [ $NOUSB = 1 ] || warn "this node starts as the STANDBY: its sticks WILL BE OVERWRITTEN with $([ -n "$PVMID" ] && echo "$PNAME's" || echo "the primary's") networks at the first sync, whatever they hold now; the VM does not serve before that";;
 esac
 [ -n "$VMS" ] || warn "the cluster lists no VM at all (pvesh get /cluster/resources): the name and address checks have nothing to look at"
 if printf '%s\n' "$VMS" | awk -v n="$NAME" '$2 == n { f = 1 } END { exit !f }'; then

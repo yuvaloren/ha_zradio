@@ -150,9 +150,18 @@ check "fixed addresses: the first VM already names this one as its peer — it i
 node "$T/j2"; peer_vm "$T/j2" 120 zradio1 standby; zvm "$T/j2"
 check "the first VM is the initial STANDBY: this one is the initial primary" bash -c '[ "$2" = 0 ] && grep -q "starts as the PRIMARY" "$1/out" && grep -q "PRIORITY=110" "$1/out"' _ "$T/j2" "$RC"
 zvm "$T/j2" --initial-role standby
-check "…and saying standby too is refused: the pair would have nobody holding the networks" bash -c '[ "$2" = 2 ] && grep -q "zradio1 was installed as the initial standby: this node.s VM is the initial primary" "$1/out"' _ "$T/j2" "$RC"
+check "…and saying standby too is refused: the pair would have nobody holding the networks" bash -c '[ "$2" = 2 ] && grep -q "zradio1 was installed as the initial standby and does not serve the radios: this node.s VM is the initial primary" "$1/out"' _ "$T/j2" "$RC"
 node "$T/j3"; peer_vm "$T/j3" 120 zradio1 primary; zvm "$T/j3" --initial-role primary --run
 check "two primaries: refused before anything" bash -c '[ "$2" = 2 ] && grep -q "two primaries would be two different sets of networks" "$1/out" && ! grep -q "^qm" "$1/calls"' _ "$T/j3" "$RC"
+# the two swapped since the first install: the first VM was the initial STANDBY and serves today (this node's VM is built again beside it)
+node "$T/j4"; peer_vm "$T/j4" 120 zradio1 standby; : > "$T/j4/g/120/serves"; zvm "$T/j4"
+check "the first VM was the initial standby and SERVES the radios today: it holds the networks, so this one is the STANDBY (priority 100), and it is told that its sticks will be overwritten" bash -c '[ "$2" = 0 ] && grep -q "NOTE  this node starts as the STANDBY: its sticks WILL BE OVERWRITTEN with zradio1.s networks" "$1/out" && grep -q "PRIORITY=100" "$1/out" && ! grep -q "starts as the PRIMARY" "$1/out" && grep -q -- "--initial-role standby" "$1/out"' _ "$T/j4" "$RC"
+zvm "$T/j4" --initial-role standby --run --start
+check "...said outright (--initial-role standby): built and installed as the initial standby, and the one that serves writes its networks onto it" bash -c '[ "$2" = 0 ] && grep -q "guest: bash /opt/zradio/kit/guest/install.sh --conf /root/zradio.conf --from-node --run --detect --initial-role standby > " "$1/calls" && grep -q "The pair is complete: zradio1 on nodeb, zradio2 on nodea. zradio1 writes its networks onto the other" "$1/out"' _ "$T/j4" "$RC"
+node "$T/j5"; peer_vm "$T/j5" 120 zradio1 standby; : > "$T/j5/g/120/serves"; zvm "$T/j5" --initial-role primary --run
+check "...and a primary beside a VM that serves: refused before anything, with the reason" bash -c '[ "$2" = 2 ] && grep -q "zradio1 serves the radios today, so it holds the house.s networks: this node.s VM is the initial standby (two primaries" "$1/out" && ! grep -q "^qm" "$1/calls"' _ "$T/j5" "$RC"
+node "$T/j6"; peer_vm "$T/j6" 120 zradio1 primary; : > "$T/j6/g/120/serves"; zvm "$T/j6"
+check "an initial primary that serves: the standby, as before" bash -c '[ "$2" = 0 ] && grep -q "starts as the STANDBY" "$1/out" && grep -q "PRIORITY=100" "$1/out"' _ "$T/j6" "$RC"
 zvm "$T/j3" --peer 10.20.30.9 --run
 check "addresses that do not fit the first VM's: refused before anything" bash -c '[ "$2" = 2 ] && grep -q "the two do not fit" "$1/out" && ! grep -q "^qm" "$1/calls"' _ "$T/j3" "$RC"
 : > "$T/j3/agent-down-120"; zvm "$T/j3" --run
@@ -201,7 +210,7 @@ check "…the first VM is told this VM's address (the kit's installer there, --p
   [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] && grep -qx "PEER=192.168.1.32" "$1/g/120/root/etc/zradio/zradio.conf" && grep -q "DONE  zradio1 knows its peer now: 192.168.1.32" "$1/out" && grep -q "      | DONE  keepalived reloaded" "$1/out" && grep -q "WOULD tell zradio1 (nodeb) this VM.s address once DHCP has given it one" "$1/out"' _ "$T/wd"
 check "…paired, started, and this VM's address is the one to reserve" bash -c '[ -s "$1/g/120/trusted" ] && [ -s "$1/g/109/trusted" ] && grep -q "guest: systemctl start zradio.target" "$1/calls" && grep -q "The pair is complete: zradio1 on nodeb, zradio2 on nodea" "$1/out" && grep -q "RESERVE 192.168.1.32 for zradio2" "$1/out"' _ "$T/wd"
 node "$T/wf"; peer_vm "$T/wf" 120 zradio1 primary; peer_dhcp "$T/wf" 120 zradio1; : > "$T/wf/peer-fail"; zvm "$T/wf" --run --start
-check "the first VM cannot be told its peer: exit 1, no keys exchanged, nothing started" bash -c '[ "$2" = 1 ] && grep -q "FAIL  zradio1 could not be told its peer.s address 10.20.30.77" "$1/out" && ! grep -q "zradio-sync" "$1/calls" && ! grep -q "guest: systemctl start" "$1/calls"' _ "$T/wf" "$RC"
+check "the first VM cannot be told its peer: exit 1, no keys exchanged, nothing started" bash -c '[ "$2" = 1 ] && grep -q "FAIL  zradio1 could not be told its peer.s address 10.20.30.77" "$1/out" && ! grep -qE "zradio-sync (keys|trust|peer-hello)" "$1/calls" && ! grep -q "guest: systemctl start" "$1/calls"' _ "$T/wf" "$RC"
 node "$T/wg"; zvm "$T/wg" --initial-role primary --vip 192.168.1.20 --gateway 192.168.1.1
 check "DHCP and --gateway: refused (the gateway is DHCP's)" bash -c '[ "$2" = 2 ] && grep -q "die: --gateway goes with --self" "$1/out"' _ "$T/wg" "$RC"
 zvm "$T/wg" --initial-role primary

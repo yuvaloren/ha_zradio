@@ -137,8 +137,8 @@ mk() { # a canned guest, made at the first word to it; the cloud-init file of a 
   [ -d "\$R" ] && return 0
   mkdir -p "\$R/usr/local/sbin" "\$R/etc/zradio" "\$R/var/log" "\$R/var/lib/zradio" "\$R/root" "\$R/opt" "\$G/bin"
   cp "\$d/radios.conf" "\$R/etc/zradio/radios.conf"
-  printf '#!/usr/bin/env bash\ncase "\$1" in keys) echo "SYNCKEY ssh-ed25519 %s"; echo "HOSTKEY ssh-ed25519 %s";; trust) [ ! -f %q ] || exit 1; echo "\$*" > %q;; peer-hello) [ ! -f %q ] || exit 255; echo "hello name=peer serving=no";; esac\n' \\
-    "\$(printf 'SyncKeyOfVm%sAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' "\$id" | cut -c1-68)" "\$(printf 'HostKeyOfVm%sAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' "\$id" | cut -c1-68)" "\$d/trust-fail" "\$G/trusted" "\$d/hello-fail" > "\$R/usr/local/sbin/zradio-sync"
+  printf '#!/usr/bin/env bash\ncase "\$1" in keys) echo "SYNCKEY ssh-ed25519 %s"; echo "HOSTKEY ssh-ed25519 %s";; trust) [ ! -f %q ] || exit 1; echo "\$*" > %q;; peer-hello) [ ! -f %q ] || exit 255; echo "hello name=peer serving=no";; hello) echo "HELLO name=canned role=\$([ -f %q ] && echo MASTER || echo BACKUP) serving=\$([ -f %q ] && echo yes || echo no) dirty=no";; esac\n' \\
+    "\$(printf 'SyncKeyOfVm%sAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' "\$id" | cut -c1-68)" "\$(printf 'HostKeyOfVm%sAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' "\$id" | cut -c1-68)" "\$d/trust-fail" "\$G/trusted" "\$d/hello-fail" "\$G/serves" "\$G/serves" > "\$R/usr/local/sbin/zradio-sync"
   printf '#!/usr/bin/env bash\necho "this VM: standby, ready"\n' > "\$R/usr/local/sbin/zradio-serve"
   chmod +x "\$R/usr/local/sbin/"*
 }

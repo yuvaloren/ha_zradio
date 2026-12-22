@@ -515,9 +515,9 @@ pair "$T/n3"; A="$T/n3/a"; B="$T/n3/b"; nodes_except 49 50 > "$B/nodes"; sync "$
 check "the standby holds a node the active lacks AND lacks one the active holds: both changed while apart — CONFLICT: exit 1, nothing synced, nobody switched, no raise" bash -c '[ "$3" = 1 ] && grep -q "event=sync result=conflict .*both copies changed while apart (the standby: change=no since=- extra=1 lacks=1; this VM: changed=no)" "$1/journal" && grep -q "event=sync result=note .*conflict members: extra_ids=zwave:50/[0-9a-f]* lacks_ids=zwave:49/[0-9a-f]* (all of it: .*sync-conflict.json" "$1/journal" && ! grep -qE "zradio-switch|raise" "$1/calls" && ! grep -q "^zradio-apply" "$2/calls" && grep -q "lacks_ids=zwave:49/" "$1/state/sync-conflict.json"' _ "$A" "$B" "$RC"
 check "…it says how a person decides: drop-mine on the VM whose copy goes (on the active: switch first)" bash -c 'grep -q "result=conflict .*a person decides. To keep THIS VM.s copy: zradio-sync drop-mine on 10.20.30.6. To keep the standby.s: zradio-switch --run --no-sync here, then zradio-sync drop-mine here$" "$1/journal"' _ "$A"
 : > "$A/calls"; sync "$A" run --reason nightly
-check "…the next nightly: no read, no pause — waiting for a person, said on stdout (the loud line again only every 6 h)" bash -c '[ "$2" = 1 ] && grep -q "waiting for a person; nothing read" "$1/out" && ! grep -q "^systemctl stop" "$1/calls" && [ "$(grep -c "result=conflict" "$1/journal")" = 1 ]' _ "$A" "$RC"
+check "…the next nightly: no read, no pause — waiting for a person, said on stdout (the loud line again only every 6 h); exit 75, which the units count as no failure (not a crash loop at every tick)" bash -c '[ "$2" = 75 ] && grep -q "waiting for a person; nothing read" "$1/out" && ! grep -q "^systemctl stop" "$1/calls" && [ "$(grep -c "result=conflict" "$1/journal")" = 1 ]' _ "$A" "$RC"
 touch -d '7 hours ago' "$A/state/sync-conflict.json"; sync "$A" tick
-check "…6 h later, the tick says it again (loud), still no read" bash -c '[ "$(grep -c "result=conflict" "$1/journal")" = 2 ] && grep -q "still waiting for a person" "$1/journal" && ! grep -q "^systemctl stop" "$1/calls"' _ "$A"
+check "…6 h later, the tick says it again (loud), still no read, and the tick does not fail (75)" bash -c '[ "$2" = 75 ] && [ "$(grep -c "result=conflict" "$1/journal")" = 2 ] && grep -q "still waiting for a person" "$1/journal" && ! grep -q "^systemctl stop" "$1/calls"' _ "$A" "$RC"
 sync "$B" drop-mine
 check "drop-mine on the standby: its marks go, its hello says accept=yes" bash -c '[ "$2" = 0 ] && [ ! -e "$1/state/unsynced-change" ] && ( . "$1/env.sh"; bash "'"$TOOL"'" hello ) | grep -q " accept=yes"' _ "$B" "$RC"
 sync "$A" tick
@@ -574,6 +574,37 @@ pair "$T/b5"; A="$T/b5/a"; B="$T/b5/b"; echo '[{"ieee_address": "00:15:8d:00:01:
 python3 -c 'import json,sys; json.dump({"gen": "x", "zigbee": {"from": "own", "devices": ["00:15:8d:00:01:02:03:04", "00:15:8d:00:01:02:03:05"]}}, open(sys.argv[1], "w"))' "$B/state/members-baseline.json"
 sync "$A" run
 check "Zigbee: a device the active's coordinator dropped since the last write is not the standby's own: written" bash -c '[ "$3" = 0 ] && grep -q "^zradio-apply --run --from .*/in/current" "$2/calls" && ! grep -q "zradio-switch" "$1/calls"' _ "$A" "$B" "$RC"
+
+echo "-- Zigbee: the members are the devices a restore writes (children, and devices with a link key of their own)"
+# zigpy-cli's backup lists every device in the coordinator's tables (ieee_address without colons, nwk_address, is_child,
+# link_key when it holds one); a restore (zigpy 2.4.1, zigpy-znp 1.1.1) writes only the children and the keyed ones.
+LK='"link_key": {"key": "00112233445566778899aabbccddeeff", "tx_counter": 3, "rx_counter": 7}'
+ZK='{"ieee_address": "00158d0001020304", "nwk_address": "1111", "is_child": false, '"$LK"'}'     # keyed, on both
+ZX='{"ieee_address": "286d970001146de9", "nwk_address": "4a1b", "is_child": false}'               # no key, no child
+ZY='{"ieee_address": "00158d0001020307", "nwk_address": "1c2d", "is_child": false, '"$LK"'}'     # keyed
+ZC='{"ieee_address": "00158d0001020308", "nwk_address": null, "is_child": true}'                 # the coordinator's child
+pair "$T/z1"; A="$T/z1/a"; B="$T/z1/b"; echo "[$ZK]" > "$A/zb-devices"; echo "[$ZK, $ZX]" > "$B/zb-devices"; sync "$A" run
+check "the standby's coordinator names a device without a link key that is no child (no restore writes it): no member — written, no refusal, no switch" bash -c '[ "$3" = 0 ] && grep -q "^zradio-apply --run --from .*/in/current" "$2/calls" && ! grep -q "REFUSED" "$2/journal" && ! grep -q "zradio-switch" "$1/calls"' _ "$A" "$B" "$RC"
+check "…and it is not in the baseline either (the standby's own read, as members)" bash -c 'python3 -c "import json,sys; b=json.load(open(sys.argv[1])); assert b[\"zigbee\"][\"from\"]==\"own\" and b[\"zigbee\"][\"devices\"]==[\"00:15:8d:00:01:02:03:04\"]" "$1/state/members-baseline.json"' _ "$B"
+pair "$T/z2"; A="$T/z2/a"; B="$T/z2/b"; echo "[$ZK]" > "$A/zb-devices"; echo "[$ZK, $ZY]" > "$B/zb-devices"; sync "$A" run
+check "…one WITH a link key of its own is a member: newer (extra=1, named), and the handover follows" bash -c '[ "$2" = 0 ] && grep -q "REFUSED newer change=no since=- extra=1 lacks=0 extra_ids=zigbee:00:15:8d:00:01:02:03:07 " "$1/journal" && grep -q "^zradio-switch --run --no-sync$" "$1/calls"' _ "$A" "$RC"
+pair "$T/z3"; A="$T/z3/a"; B="$T/z3/b"; echo "[$ZK]" > "$A/zb-devices"; echo "[$ZK, $ZC]" > "$B/zb-devices"; sync "$A" run
+check "…so is a child of the coordinator without a key (or an address)" bash -c 'grep -q "REFUSED newer change=no since=- extra=1 lacks=0 extra_ids=zigbee:00:15:8d:00:01:02:03:08 " "$1/journal"' _ "$A"
+pair "$T/z4"; A="$T/z4/a"; B="$T/z4/b"; echo "[$ZK]" > "$A/zb-devices"; echo "[$ZK, $ZX]" > "$B/zb-devices"; nodes_except "" 50 > "$A/nodes"; nodes_except "" 50 > "$B/nodes"; touch "$A/state/change-seen"; sync "$A" run --reason device-change
+check "2026-12-05's second conflict: the active changed (node 90 there), the standby's coordinator still names a device no restore carries — written now, no conflict" bash -c '[ "$3" = 0 ] && grep -q "^zradio-apply --run --from .*/in/current" "$2/calls" && ! grep -q "result=conflict" "$1/journal" && [ ! -e "$1/state/sync-conflict.json" ]' _ "$A" "$B" "$RC"
+pair "$T/z5"; A="$T/z5/a"; B="$T/z5/b"; echo "[$ZK, $ZX]" > "$A/zb-devices"; echo "[$ZK, $ZY]" > "$B/zb-devices"; sync "$A" run
+check "the ACTIVE's coordinator names one no restore carries, the standby has a keyed device of its own: it lacks nothing a sync could give it (lacks=0) — handover, not a conflict" bash -c '[ "$2" = 0 ] && grep -q "REFUSED newer change=no since=- extra=1 lacks=0 extra_ids=zigbee:00:15:8d:00:01:02:03:07 lacks_ids=-" "$1/journal" && grep -q "^zradio-switch --run --no-sync$" "$1/calls" && ! grep -q "result=conflict" "$1/journal"' _ "$A" "$RC"
+check "…its read line names it (zigbee_not_carried=1:<ieee>), and the set's manifest keeps it out of the members" bash -c 'grep -q "result=note gen=.* read: zwave=0xd1a2b3c4/49,zigbee=00:12:4b:00:aa:bb:cc:dd/1a2b/25 zigbee_not_carried=1:28:6d:97:00:01:14:6d:e9 pause_s=" "$1/journal" && grep -q "^zradio-apply --run --only zigbee --from .*/in/raise" "$2/calls"' _ "$A" "$B"
+pair "$T/z6"; A="$T/z6/a"; B="$T/z6/b"; echo "[$ZK, $ZX]" > "$A/zb-devices"; echo "[$ZK]" > "$B/zb-devices"; sync "$A" run
+check "a read with one: the manifest's members leave it out, not_carried names it, devices counts all" bash -c 'python3 -c "import json,sys; z=json.load(open(sys.argv[1]))[\"zigbee\"]; assert z[\"content\"][\"devices\"]==[\"00:15:8d:00:01:02:03:04\"] and z[\"not_carried\"]==[\"28:6d:97:00:01:14:6d:e9\"] and z[\"devices\"]==2" "$1/secrets/sync/in/current/manifest.json"' _ "$B"
+pair "$T/z7"; A="$T/z7/a"; B="$T/z7/b"; echo "[$ZK, $ZX]" > "$A/zb-devices"; echo "[$ZK, $ZY]" > "$B/zb-devices"; : > "$B/zb-fail"; sync "$A" run
+python3 -c 'import json,sys
+p = sys.argv[1]; m = json.load(open(p))
+m["zigbee"]["content"]["devices"] = ["00:15:8d:00:01:02:03:04", "28:6d:97:00:01:14:6d:e9"]; m["zigbee"].pop("not_carried")    # as a kit before 2026-12-05 counted
+json.dump(m, open(p, "w"), indent=1)' "$A/secrets/sync/out/manifest.json"
+rm -f "$B/zb-fail"; sync "$A" run
+check "a set from an older kit (its members count every backup device): the standby counts the image itself — lacks=0, handover, not a conflict" bash -c '[ "$2" = 0 ] && grep -q "REFUSED newer change=no since=- extra=1 lacks=0 extra_ids=zigbee:00:15:8d:00:01:02:03:07 lacks_ids=-" "$1/journal" && grep -q "^zradio-switch --run --no-sync$" "$1/calls"' _ "$A" "$RC"
+check "…no link key appears anywhere (out, journal, state, calls)" bash -c '! grep -rqs 00112233445566778899aabbccddeeff "$1/out" "$1/journal" "$1/state" "$1/calls" "$2/out" "$2/journal" "$2/state" "$2/calls"' _ "$A" "$B"
 
 echo "-- why the link failed: a host key that changed is named, and the node's helper can ask"
 pair "$T/k1"; A="$T/k1/a"; : > "$A/ssh-hostkey"; sync "$A" run --reason nightly

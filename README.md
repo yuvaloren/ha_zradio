@@ -46,6 +46,8 @@ The one question to get right:
 | **standby** | **will be wiped**: the first sync overwrites them with the primary's networks. |
 
 "Initially", because after that first sync the two VMs are equals and swap at every failover.
+A VM built later beside one that serves the radios (a node replaced, a VM built again) is not asked: the one that
+serves holds your networks, so the new one is the standby.
 
 Without questions: `./install.sh --answers my.answers --run` ([answers.example](answers.example)), or every answer
 as an option (`./install.sh --help`). Nothing is changed without `--run` or a `y`.
