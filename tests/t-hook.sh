@@ -77,6 +77,30 @@ open(d + "/calls", "a").write("pvesh " + " ".join(a) + "\\n")
 def opt(k): return a[a.index(k) + 1] if k in a else ""
 if a[1] == "/cluster/mapping/usb": sys.stdout.write(open(d + "/usbmap.json").read()); sys.exit(0)
 if a[1] == "/cluster/resources": sys.stdout.write(open(d + "/resources.json").read() if os.path.exists(d + "/resources.json") else "[]"); sys.exit(0)
+q = re.match(r"^/nodes/([^/]+)/qemu/(\\d+)/monitor$", a[1])
+if q:      # QEMU's monitor: the ids of its USB devices are d/qemu-usb; its open file for the adapter is d/proc/<pid>/fd/33
+    import glob
+    ids = open(d + "/qemu-usb").read().split() if os.path.exists(d + "/qemu-usb") else []
+    fds = glob.glob(d + "/proc/*/fd"); fd = fds[0] + "/33" if fds else ""
+    def keep(): open(d + "/qemu-usb", "w").write("".join(i + "\\n" for i in ids))
+    w = opt("--command").split(None, 1)
+    if w == ["info", "usb"]:
+        for k, i in enumerate(ids): print("  Device 2.%d, Port %d, Speed 12 Mb/s, Product a device, ID: %s" % (k + 1, k + 1, i))
+    elif w[0] == "device_del":
+        if w[1] not in ids: print("Error: Device '%s' not found" % w[1])
+        elif not os.path.exists(d + "/del-stuck"):
+            ids.remove(w[1]); keep()
+            if fd and os.path.islink(fd): os.remove(fd)
+    elif w[0] == "device_add":
+        i = re.search(r"(?:^|,)id=([^,]+)", w[1]).group(1)
+        if os.path.exists(d + "/add-fails") or i in ids: print("Error: the device was not added")
+        else:
+            ids.append(i); keep()
+            if fd and not os.path.exists(d + "/qemu-blind"):
+                if os.path.islink(fd): os.remove(fd)
+                os.symlink(d + "/usbdev/001/%03d" % int(open(d + "/sys/1-3.2.3/devnum").read()), fd)
+            if os.path.exists(d + "/bt-flaps"): open(d + "/flap-c", "w").write("0")
+    sys.exit(0)
 m = re.match(r"^/nodes/([^/]+)/qemu/(\\d+)/agent/(exec|exec-status)$", a[1])
 if not m: sys.exit(2)
 vmid = m.group(2); os.makedirs(d + "/execs", exist_ok=True)
@@ -273,4 +297,128 @@ linked "$T/l11" "POWER_PORTS=1-3:2 2-4:2" "REPIN=0"; echo NO > "$T/l11/guest-pow
 check "REPIN=0 with stick power: only the power question" bash -c 'grep -q "^qm guest exec 100 --timeout 20 -- /bin/sh -c echo @@power; /usr/local/sbin/zradio-serve power-wanted 2>/dev/null; true$" "$1/calls" && ! grep -q link-status "$1/calls"' _ "$T/l11"
 linked "$T/l12" "POWER_PORTS=1-3:2 2-4:2"; asks "$T/l12"; heal "$T/l12"
 check "both in one look: re-paired AND the power cycled" bash -c 'grep -q "result=repinned" "$1/journal" && grep -q "result=cycled" "$1/journal"' _ "$T/l12"
+echo "-- the VM's Bluetooth adapter (BLUETOOTH= in its conf) is no stick"
+btvm() { # btvm <dir>: zradio1 names its two sticks and, third, a Bluetooth adapter by its id
+  printf '%s\n' "name: zradio1" "usb0: host=10c4:ea70" "usb1: host=10c4:ea60" "usb2: host=0b05:1d70" "hookscript: local:snippets/zradio-hook.sh" > "$1/pve/nodes/nodea/qemu-server/100.conf"
+}
+world "$T/bt1"; btvm "$T/bt1"; power "$T/bt1" "BLUETOOTH=0b05:1d70"; hook "$T/bt1" 100 pre-start
+check "the adapter is not on the node: the start does not wait for it" bash -c '[ "$2" = 0 ] && [ "$(slept "$1")" = 0 ] && grep -qx "event=hook result=ok vm=zradio1 phase=pre-start waited_s=0 cycled=no" "$1/journal"' _ "$T/bt1" "$RC"; [ "$FAIL" = 0 ] || cat "$T/bt1/out"
+world "$T/bt2"; btvm "$T/bt2"; power "$T/bt2" "WAIT=4"; hook "$T/bt2" 100 pre-start
+check "…without that line it would be a stick like the others, and waited for" bash -c '[ "$2" = 0 ] && [ "$(slept "$1")" = 4 ] && grep -q "result=started-without .*missing=0b05:1d70" "$1/journal"' _ "$T/bt2" "$RC"; [ "$FAIL" = 0 ] || cat "$T/bt2/out" "$T/bt2/journal"
+world "$T/bt3"; btvm "$T/bt3"; power "$T/bt3" "BLUETOOTH=0B05:1D70" "WAIT=4"; rm -rf "$T/bt3/sys/1-3.2.4"; : > "$T/bt3/dead-1-3.2.4"; hook "$T/bt3" 100 pre-start
+check "a stick that is missing is still waited for, and named alone" bash -c '[ "$2" = 0 ] && [ "$(slept "$1")" = 4 ] && grep -q "missing=10c4:ea60$" "$1/journal"' _ "$T/bt3" "$RC"; [ "$FAIL" = 0 ] || cat "$T/bt3/out" "$T/bt3/journal"
+onbus() { mkdir -p "$1/sys/1-5"; echo 0b05 > "$1/sys/1-5/idVendor"; echo 1d70 > "$1/sys/1-5/idProduct"; }      # the adapter, on the node's bus
+world "$T/bt4"; btvm "$T/bt4"; onbus "$T/bt4"; power "$T/bt4" "BLUETOOTH=0b05:1d70"; other "$T/bt4" lodger "usb0: host=0b05:1d70"; echo 9001 > "$T/bt4/running"; hook "$T/bt4" 100 pre-start
+check "another running VM holds the adapter: this VM's start is not refused over it" bash -c '[ "$2" = 0 ] && ! grep -q REFUSED "$1/out" && grep -q "result=ok" "$1/journal"' _ "$T/bt4" "$RC"; [ "$FAIL" = 0 ] || cat "$T/bt4/out"
+world "$T/bt4b"; btvm "$T/bt4b"; onbus "$T/bt4b"; other "$T/bt4b" lodger "usb0: host=0b05:1d70"; echo 9001 > "$T/bt4b/running"; hook "$T/bt4b" 100 pre-start
+check "…(without the line: refused, as for a stick)" bash -c '[ "$2" = 1 ] && grep -q "REFUSED: lodger runs on this node" "$1/out"' _ "$T/bt4b" "$RC"; [ "$FAIL" = 0 ] || cat "$T/bt4b/out"
+world "$T/bt5"; btvm "$T/bt5"; sed -i "s/host=0b05:1d70/host=1-3.2.3/" "$T/bt5/pve/nodes/nodea/qemu-server/100.conf"; power "$T/bt5" "BLUETOOTH=1-3.2.3"; hook "$T/bt5" 100 pre-start
+check "an adapter named by its socket: not waited for either" bash -c '[ "$2" = 0 ] && [ "$(slept "$1")" = 0 ]' _ "$T/bt5" "$RC"
+echo "-- the helper keeps the VM's Bluetooth adapter in the VM (QEMU loses an adapter that leaves the bus and comes straight back)"
+# The fake, on top of world's: the adapter at 1-3.2.3 (bus 1, device <dir>/sys/1-3.2.3/devnum); QEMU is this test's own
+# process (its pid file), whose open files and command line are <dir>/proc/<pid>; QEMU's monitor is pvesh's
+# (device_del, device_add, info usb: <dir>/qemu-usb holds the ids QEMU has). device_add makes QEMU open the adapter as
+# it is on the bus then. The kernel, one `sleep` second each:
+#   bt-patched     firmware is in the adapter that the VM's kernel did not load: one second after QEMU has it (or as
+#                  many as the file says), the VM's kernel makes it start over. It is a new device (devnum + 1)
+#                  without that firmware, and QEMU still holds the old one, unless
+#   qemu-retakes   QEMU takes the new device by itself
+#   bt-flaps       QEMU has the adapter for 10 s after it was put in, loses it for 11 s, has it again for 10 s, and so on
+# knobs of the monitor: qemu-blind (device_add does not open the adapter) · del-stuck (device_del does nothing) ·
+#   add-fails (device_add adds nothing)
+btnode() { # btnode <dir> [conf lines…]: zradio1 runs with its sticks and the adapter (usb2); QEMU has all three open
+  local d=$1 q; shift
+  world "$d"; btvm "$d"; power "$d" "BLUETOOTH=0b05:1d70" "$@"; echo 100 > "$d/running"; mkdir -p "$d/qrun" "$d/proc/$$/fd" "$d/usbdev"; echo $$ > "$d/qrun/100.pid"
+  mkdir -p "$d/sys/1-3.2.3" "$d/sys/1-3.2.3:1.0"; echo 0b05 > "$d/sys/1-3.2.3/idVendor"; echo 1d70 > "$d/sys/1-3.2.3/idProduct"; echo 1 > "$d/sys/1-3.2.3/busnum"; echo 14 > "$d/sys/1-3.2.3/devnum"
+  printf '%s\0' /usr/bin/kvm -id 100 -name zradio1 -device qemu-xhci,id=xhci -device usb-host,bus=xhci.0,port=1,vendorid=0x10c4,productid=0xea70,id=usb0 \
+    -device usb-host,bus=xhci.0,port=2,vendorid=0x10c4,productid=0xea60,id=usb1 -device usb-host,bus=xhci.0,port=3,vendorid=0x0b05,productid=0x1d70,id=usb2 > "$d/proc/$$/cmdline"
+  ln -s "$d/usbdev/001/008" "$d/proc/$$/fd/31"; ln -s "$d/usbdev/001/010" "$d/proc/$$/fd/32"; ln -s "$d/usbdev/001/014" "$d/proc/$$/fd/33"
+  ln -s /dev/null "$d/proc/$$/fd/0"
+  printf '%s\n' usb0 usb1 usb2 > "$d/qemu-usb"
+  q="$d/proc/$$/fd/33"
+  cat >> "$d/bin/kernel" <<SH
+# the Bluetooth adapter's second
+n=\$(cat "\$d/sys/1-3.2.3/devnum" 2>/dev/null) || exit 0
+has() { [ "\$(readlink "$q" 2>/dev/null)" = "\$d/usbdev/001/\$(printf %03d "\$n")" ]; }
+if [ -f "\$d/bt-flaps" ]; then
+  c=\$(( \$(cat "\$d/flap-c" 2>/dev/null || echo 10) + 1 )); echo \$c > "\$d/flap-c"
+  if [ \$((c % 21)) -lt 10 ]; then ln -sfn "\$d/usbdev/001/\$(printf %03d "\$n")" "$q"; else ln -sfn "\$d/usbdev/001/000" "$q"; fi
+  exit 0
+fi
+if has && [ -f "\$d/bt-patched" ]; then
+  w=\$(( \$(cat "\$d/bt-seen" 2>/dev/null || echo 0) + 1 )); echo \$w > "\$d/bt-seen"; after=\$(cat "\$d/bt-patched"); [ \$w -ge "\${after:-1}" ] || exit 0
+  rm -f "\$d/bt-patched" "\$d/bt-seen"; n=\$((n + 1)); echo \$n > "\$d/sys/1-3.2.3/devnum"; echo "starts-over \$n" >> "\$d/calls"
+  [ ! -f "\$d/qemu-retakes" ] || ln -sfn "\$d/usbdev/001/\$(printf %03d "\$n")" "$q"
+fi
+SH
+}
+lost() { ln -sfn "$1/usbdev/001/013" "$1/proc/$$/fd/33"; }      # QEMU holds the adapter under its old number: the new device is not its
+btheal() { local d=$1; shift; ZRADIO_HOOK_PROC="$d/proc" ZRADIO_HOOK_USBDEV="$d/usbdev" heal "$d" "$@"; }      # btheal <dir> [phase]
+mons() { grep -c "monitor --command $2" "$1/calls"; }      # mons <dir> <the monitor line's start>: how often QEMU's monitor got it
+export -f mons
+
+btnode "$T/b1"; btheal "$T/b1"
+check "QEMU has the adapter open: nothing is done, nothing said, no wait" bash -c '[ "$2" = 0 ] && ! grep -q "monitor" "$1/calls" && ! grep -q "^sleep" "$1/calls" && [ ! -s "$1/journal" ]' _ "$T/b1" "$RC"
+btnode "$T/b2"; lost "$T/b2"; btheal "$T/b2"
+check "QEMU holds it under its old number: after 6 s it is taken out of the VM and put in again, with the words QEMU was started with" bash -c 'grep -qx "sleep 6" "$1/calls" && grep -qx "pvesh create /nodes/nodea/qemu/100/monitor --command device_del usb2" "$1/calls" && grep -qx "pvesh create /nodes/nodea/qemu/100/monitor --command device_add usb-host,bus=xhci.0,port=3,vendorid=0x0b05,productid=0x1d70,id=usb2" "$1/calls"' _ "$T/b2"; [ "$FAIL" = 0 ] || cat "$T/b2/out" "$T/b2/calls"
+check "…it is looked at once more 15 s later, and said: bt-in, one re-plug" bash -c 'grep -qx "sleep 15" "$1/calls" && grep -q "^event=hook result=bt-in vm=zradio1 phase=heal-once adapter=0b05:1d70 at=1-3.2.3 replugs=1 " "$1/journal" && [ "$(wc -l < "$1/journal")" = 1 ]' _ "$T/b2"
+check "…QEMU has it open now" bash -c '[ "$(readlink "$1/proc/$2/fd/33")" = "$1/usbdev/001/014" ]' _ "$T/b2" "$$"
+check "…and no stick's device was touched: the only device_del and device_add are usb2's" bash -c '[ "$(mons "$1" device_del)" = 1 ] && [ "$(mons "$1" device_add)" = 1 ] && ! grep -qE "monitor --command device_(del|add) .*usb[01]( |,|$)" "$1/calls"' _ "$T/b2"
+btheal "$T/b2"
+check "…the next look finds it in the VM: nothing more" bash -c '[ "$(mons "$1" device_del)" = 1 ] && [ "$(wc -l < "$1/journal")" = 1 ]' _ "$T/b2"
+
+btnode "$T/b3"; lost "$T/b3"; : > "$T/b3/bt-patched"; btheal "$T/b3"
+check "firmware in the adapter that the VM's kernel did not load (the reference pair, 2026-12-20): put in, the VM's kernel makes it start over, QEMU loses it again, and it is put in a second time" bash -c '[ "$(mons "$1" device_add)" = 2 ] && grep -q "^starts-over 15$" "$1/calls" && grep -q "result=bt-in .*replugs=2 " "$1/journal"' _ "$T/b3"; [ "$FAIL" = 0 ] || cat "$T/b3/out" "$T/b3/calls" "$T/b3/journal"
+check "…and it is the new device that QEMU has" bash -c '[ "$(readlink "$1/proc/$2/fd/33")" = "$1/usbdev/001/015" ]' _ "$T/b3" "$$"
+btnode "$T/b3b"; lost "$T/b3b"; echo 10 > "$T/b3b/bt-patched"; btheal "$T/b3b"
+check "…a VM whose kernel takes 10 s to get to the adapter (it was busy with the device before): the look 15 s after the first re-plug sees that the adapter left again, and it is put in a second time" bash -c '[ "$(mons "$1" device_add)" = 2 ] && grep -q "result=bt-in .*replugs=2 " "$1/journal" && [ "$(readlink "$1/proc/$2/fd/33")" = "$1/usbdev/001/015" ]' _ "$T/b3b" "$$"; [ "$FAIL" = 0 ] || cat "$T/b3b/out" "$T/b3b/calls" "$T/b3b/journal"
+btnode "$T/b4"; lost "$T/b4"; : > "$T/b4/bt-patched"; : > "$T/b4/qemu-retakes"; btheal "$T/b4"
+check "…where QEMU takes the new device by itself, once is enough: the second look, 15 s later, sees it" bash -c '[ "$(mons "$1" device_add)" = 1 ] && grep -q "result=bt-in .*replugs=1 " "$1/journal" && [ "$(readlink "$1/proc/$2/fd/33")" = "$1/usbdev/001/015" ]' _ "$T/b4" "$$"
+
+btnode "$T/b5"; rm -rf "$T/b5/sys/1-3.2.3"; btheal "$T/b5"; btheal "$T/b5"
+check "the adapter is not on the node's USB: nothing to put in, said once (bt-absent)" bash -c '! grep -q "monitor" "$1/calls" && [ "$(grep -c "result=bt-absent .*adapter=0b05:1d70" "$1/journal")" = 1 ] && [ "$(wc -l < "$1/journal")" = 1 ]' _ "$T/b5"
+btnode "$T/b6"; lost "$T/b6"; : > "$T/b6/qemu-blind"; btheal "$T/b6"
+check "QEMU does not keep it: three tries in a look, then said (bt-out) with when the next try is" bash -c '[ "$(mons "$1" device_add)" = 3 ] && grep -q "^event=hook result=bt-out vm=zradio1 phase=heal-once adapter=0b05:1d70 at=1-3.2.3 replugs=3 .*after 3 tries: the next try is in 900 s" "$1/journal"' _ "$T/b6"; [ "$FAIL" = 0 ] || cat "$T/b6/out" "$T/b6/journal"
+btheal "$T/b6"
+check "…the next look, 5 minutes later, does not try (HEAL_GAP), and says nothing new" bash -c '[ "$(mons "$1" device_add)" = 3 ] && [ "$(wc -l < "$1/journal")" = 1 ]' _ "$T/b6"
+echo $(( $(date +%s) - 901 )) > "$T/b6/run/100.bt-gave-up"; rm -f "$T/b6/qemu-blind"; btheal "$T/b6"
+check "…a look after HEAL_GAP tries again, and this time QEMU keeps it" bash -c '[ "$(mons "$1" device_add)" = 4 ] && grep -q "result=bt-in .*replugs=1 " "$1/journal" && [ ! -e "$1/run/100.bt-gave-up" ]' _ "$T/b6"
+btnode "$T/b7"; lost "$T/b7"; mkdir -p "$T/b7/drivers/btusb"; ln -s "$T/b7/drivers/btusb" "$T/b7/sys/1-3.2.3:1.0/driver"; btheal "$T/b7"; btheal "$T/b7"
+check "this node's own Bluetooth driver has the adapter: it is NOT put into the VM (the two kernels' round would start again), said once (bt-node) with the file that keeps the driver off" bash -c '! grep -q "monitor" "$1/calls" && [ "$(grep -c "result=bt-node .*btusb.*/etc/modprobe.d/zradio-bluetooth.conf" "$1/journal")" = 1 ]' _ "$T/b7"; [ "$FAIL" = 0 ] || cat "$T/b7/out" "$T/b7/journal"
+btnode "$T/b7b"; lost "$T/b7b"; rm -f "$T/b7b/proc/$$/fd/31" "$T/b7b/proc/$$/fd/32" "$T/b7b/proc/$$/fd/33"; btheal "$T/b7b"; btheal "$T/b7b"
+check "QEMU shows no USB device file at all although the VM's sticks are on the bus (its files cannot be read this way here): nothing is taken out, said once (bt-blind)" bash -c '! grep -q "monitor" "$1/calls" && [ "$(grep -c "result=bt-blind .*shows no USB device file at all" "$1/journal")" = 1 ] && [ "$(wc -l < "$1/journal")" = 1 ]' _ "$T/b7b"; [ "$FAIL" = 0 ] || cat "$T/b7b/out" "$T/b7b/journal"
+btnode "$T/b7c"; lost "$T/b7c"; rm -f "$T/b7c/proc/$$/fd/31" "$T/b7c/proc/$$/fd/32" "$T/b7c/proc/$$/fd/33"; rm -rf "$T/b7c/sys/1-3.2.1" "$T/b7c/sys/1-3.2.4"; : > "$T/b7c/dead-1-3.2.1"; : > "$T/b7c/dead-1-3.2.4"; btheal "$T/b7c"
+check "...with no stick of the VM on the bus there is nothing to tell it by: the adapter is put in" bash -c '[ "$(mons "$1" device_add)" = 1 ] && grep -q "result=bt-in " "$1/journal"' _ "$T/b7c"; [ "$FAIL" = 0 ] || cat "$T/b7c/out" "$T/b7c/journal"
+btnode "$T/b8"; lost "$T/b8"; printf '%s\0' /usr/bin/kvm -id 100 -device usb-host,bus=xhci.0,port=3,vendorid=0x0b05,productid=0x1d70,id=usb20 > "$T/b8/proc/$$/cmdline"; btheal "$T/b8"
+check "QEMU was not started with the adapter's line (usb20 is not usb2): nothing is taken out, said (bt-fail)" bash -c '! grep -q "monitor" "$1/calls" && grep -q "result=bt-fail .*QEMU was not started with usb2" "$1/journal"' _ "$T/b8"; [ "$FAIL" = 0 ] || cat "$T/b8/out" "$T/b8/journal"
+btnode "$T/b9"; lost "$T/b9"; : > "$T/b9/del-stuck"; btheal "$T/b9"
+check "QEMU does not let go of the device: nothing is added on top of it, said" bash -c '[ "$(mons "$1" device_add)" = 0 ] && grep -q "result=bt-fail .*did not let go of usb2 within 10 s" "$1/journal"' _ "$T/b9"
+btnode "$T/b10"; lost "$T/b10"; : > "$T/b10/add-fails"; btheal "$T/b10"
+check "QEMU does not take the device again: said" bash -c 'grep -q "result=bt-fail .*did not take usb2 again" "$1/journal" && ! grep -qx usb2 "$1/qemu-usb"' _ "$T/b10"
+rm -f "$T/b10/add-fails"; btheal "$T/b10"
+check "…and the next look puts it in (QEMU has no usb2 then: the device_del finds nothing, the device_add does it)" bash -c 'grep -qx usb2 "$1/qemu-usb" && grep -q "result=bt-in " "$1/journal" && [ "$(readlink "$1/proc/$2/fd/33")" = "$1/usbdev/001/014" ]' _ "$T/b10" "$$"
+btnode "$T/b11"; lost "$T/b11"; sed -i "s/host=0b05:1d70/host=1-3.2.3/" "$T/b11/pve/nodes/nodea/qemu-server/100.conf"; power "$T/b11" "BLUETOOTH=1-3.2.3"; btheal "$T/b11"
+check "an adapter named by its socket (host=1-3.2.3): the same" bash -c '[ "$(mons "$1" device_add)" = 1 ] && grep -q "result=bt-in .*adapter=1-3.2.3 at=1-3.2.3 replugs=1 " "$1/journal"' _ "$T/b11"; [ "$FAIL" = 0 ] || cat "$T/b11/out" "$T/b11/journal"
+btnode "$T/b12"; lost "$T/b12"; rm -f "$T/b12/qrun/100.pid"; btheal "$T/b12"
+check "a VM that does not run: its adapter is not looked at" bash -c '! grep -q "monitor" "$1/calls" && ! grep -q "result=bt-" "$1/journal"' _ "$T/b12"
+btnode "$T/b13"; lost "$T/b13"; : > "$T/b13/bt-flaps"; btheal "$T/b13"
+check "an adapter that QEMU keeps losing and taking again by itself: the look ends (it does not go on for ever), said: it does not stay" bash -c '[ "$2" = 0 ] && grep -q "result=bt-out .*replugs=1 .*does not stay in zradio1" "$1/journal" && [ "$(mons "$1" device_add)" = 1 ] && [ "$(grep -c "^sleep" "$1/calls")" -lt 40 ]' _ "$T/b13" "$RC"; [ "$FAIL" = 0 ] || cat "$T/b13/out" "$T/b13/journal"
+btnode "$T/b14"; lost "$T/b14"; mkdir -p "$T/b14/run"; ( exec 8> "$T/b14/run/100.bt.lock"; flock 8; : > "$T/b14/held"; command sleep 3 ) & while [ ! -e "$T/b14/held" ]; do command sleep 0.1; done; btheal "$T/b14"
+check "a look that runs already: the helper's own does not wait for it and does nothing" bash -c '! grep -q "monitor" "$1/calls" && [ ! -s "$1/journal" ]' _ "$T/b14"
+btheal "$T/b14" bluetooth; wait
+check "…the look a person or install.sh asks for (bluetooth) waits for it and then looks itself" bash -c '[ "$2" = 0 ] && [ "$(mons "$1" device_add)" = 1 ] && grep -q "the Bluetooth adapter 0b05:1d70 is in zradio1" "$1/out"' _ "$T/b14" "$RC"; [ "$FAIL" = 0 ] || cat "$T/b14/out"
+
+echo "-- zradio-hook.sh <vmid> bluetooth: the look alone, with its answer"
+btnode "$T/c1"; btheal "$T/c1" bluetooth
+check "the adapter is in the VM: exit 0, and said" bash -c '[ "$2" = 0 ] && grep -q "zradio-hook: zradio1, bluetooth: the Bluetooth adapter 0b05:1d70 is in zradio1$" "$1/out" && ! grep -q "guest exec" "$1/calls"' _ "$T/c1" "$RC"
+btnode "$T/c2"; rm -rf "$T/c2/sys/1-3.2.3"; btheal "$T/c2" bluetooth
+check "it is not on the node: exit 1, with why" bash -c '[ "$2" = 1 ] && grep -q "the Bluetooth adapter 0b05:1d70 is NOT in zradio1: it is not on this node.s USB" "$1/out"' _ "$T/c2" "$RC"
+btnode "$T/c3"; lost "$T/c3"; : > "$T/c3/qemu-blind"; mkdir -p "$T/c3/run"; date +%s > "$T/c3/run/100.bt-gave-up"; btheal "$T/c3" bluetooth
+check "a look that was asked for does not hold back after one that gave up: it tries, and says what it found (exit 1)" bash -c '[ "$2" = 1 ] && [ "$(mons "$1" device_add)" = 3 ] && grep -q "is NOT in zradio1: on this node.s USB and not in zradio1 after 3 tries" "$1/out"' _ "$T/c3" "$RC"; [ "$FAIL" = 0 ] || cat "$T/c3/out"
+btnode "$T/c4"; rm -f "$T/c4/qrun/100.pid"; btheal "$T/c4" bluetooth
+check "the VM does not run: exit 1, said" bash -c '[ "$2" = 1 ] && grep -q "zradio1 does not run" "$1/out"' _ "$T/c4" "$RC"
+btnode "$T/c5"; power "$T/c5" "POWER_PORTS=1-3:2 2-4:2"; btheal "$T/c5" bluetooth
+check "a VM without an adapter in its conf: exit 0, said, nothing looked at" bash -c '[ "$2" = 0 ] && grep -q "no Bluetooth adapter is zradio1.s" "$1/out" && ! grep -q "monitor" "$1/calls"' _ "$T/c5" "$RC"
+btnode "$T/c6"; lost "$T/c6"; echo "NO" > "$T/c6/guest-power-wanted"; btheal "$T/c6"
+check "the helper's look does both: the VM is asked its questions, and the adapter is put in" bash -c 'grep -q "^qm guest exec 100 " "$1/calls" && grep -q "result=bt-in " "$1/journal"' _ "$T/c6"
 finish

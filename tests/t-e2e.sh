@@ -64,5 +64,18 @@ check "the first VM had no peer until the second existed, and node 2's run told 
   grep -q "| WARN  no PEER: this VM has no peer yet" "$1/out1" && grep -q "DONE  zradio1 knows its peer now: 192.168.1.22" "$1/out2" &&
   [ "$(grep -v "^#" "$1/g/100/root/etc/zradio/zradio.conf" | sort | tr "\n" " ")" = "NAME=zradio1 PEER=192.168.1.22 PRIORITY=110 SELF=192.168.1.21 VIP=192.168.1.20/24 VRID=50 " ] &&
   grep -A3 "unicast_src_ip 192.168.1.21" "$1/g/100/root/etc/keepalived/keepalived.conf" | grep -q "^ *192.168.1.22$" && grep -q "from=\"192.168.1.22\",restrict" "$1/g/100/root/root/.ssh/authorized_keys"' _ "$C"
+echo "-- a node with a USB Bluetooth adapter: the VM gets it, and the kit's real installer sets its Bluetooth up"
+# (the kit under test is a copy whose btproxy pin names the file the fake web has: t-install.sh says why)
+cluster; guest 100 both 10.20.30.5
+mkdir -p "$T/kitbt"; cp -R "$KIT/guest" "$KIT/host" "$KIT/zradio.conf.example" "$T/kitbt/"
+sed -i "s|^ZR_BTPROXY=.*|ZR_BTPROXY=9.9.9@sha256:$(sha256sum < "$C/g/100/web.deb" | cut -c1-64)|" "$T/kitbt/guest/lib/zradio-common.sh"
+mkdir -p "$C/sys/1-3.2.3"; echo 0b05 > "$C/sys/1-3.2.3/idVendor"; echo 1d70 > "$C/sys/1-3.2.3/idProduct"; echo "ASUS USB-BT600" > "$C/sys/1-3.2.3/product"
+echo e0 > "$C/sys/1-3.2.3/bDeviceClass"; echo 01 > "$C/sys/1-3.2.3/bDeviceSubClass"; echo 01 > "$C/sys/1-3.2.3/bDeviceProtocol"
+printf '%s\n' INITIAL_ROLE=primary NAME=attic1 SELF=10.20.30.5/24 PEER=10.20.30.6 VIP=10.20.30.50/24 GATEWAY=10.20.30.1 > "$C/first.answers"
+ZRADIO_VM_KIT="$T/kitbt" zvm "$C" --answers "$C/first.answers" --run; RB="$C/g/100/root"
+check "exit 0; the VM has the two sticks and, third, the adapter; its conf says BLUETOOTH=yes" bash -c '[ "$2" = 0 ] && grep "^qm create 100 " "$1/calls" | grep -q -- "--usb0 host=10c4:ea70 --usb1 host=10c4:ea60 --usb2 host=0b05:1d70 " && grep -qx "BLUETOOTH=yes" "$3/etc/zradio/zradio.conf"' _ "$C" "$RC" "$RB"; [ "$FAIL" = 0 ] || tail -25 "$C/out"
+check "the real installer, in the VM: btproxy's package installed, its key made (0600), listening on the VM's own address" bash -c 'grep -q "| == 8. Bluetooth" "$1/out" && grep -q "^dpkg -i --force-confold " "$1/g/100/calls" && [ "$(stat -c %a "$2/etc/btproxy/key")" = 600 ] && grep -q "\"listen\": \"10.20.30.5:6053\"" "$2/etc/btproxy/config.json" && grep -q "^systemctl restart btproxy.service" "$1/g/100/calls"' _ "$C" "$RB"
+check "the node ends with where Home Assistant adds it and how the key is read; the key itself is in no output and no cloud-init file" bash -c 'grep -q "Bluetooth, in Home Assistant: .*ESPHome: host 10.20.30.5, port 6053" "$1/out" && grep -q "qm guest exec 100 -- cat /etc/btproxy/key" "$1/out" && ! grep -rqF "$(cat "$2/etc/btproxy/key")" "$1/out" "$1/store/snippets" "$1/calls"' _ "$C" "$RB"
+check "the hookscript's conf names the adapter, so that a start never waits for it" bash -c 'grep -qx "BLUETOOTH=0b05:1d70" "$1/store/snippets/zradio-hook-100.conf"' _ "$C"
 [ -z "${E2E_KEEP:-}" ] || { rm -rf "$E2E_KEEP"; cp -r "$T" "$E2E_KEEP"; }
 finish

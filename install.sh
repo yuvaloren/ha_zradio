@@ -25,7 +25,7 @@
 #   --join NAME              the first radio VM, to pair with (found by itself when there is one);  --no-pair
 #   --start                  put the VM into the pair at the end        --run   do it
 #   more: --vrid --priority --pair-mac --usb-mapping --vmid --storage --snippets --memory --cores --disk --ssh-keys --conf KEY=VALUE
-#         --no-usb --allow-no-radios --image-dir --stick-power HUB:PORT --no-stick-power --third-vote-port --third-vote-hostkey   (docs/DESIGN.md)
+#         --no-usb --allow-no-radios --no-bluetooth --image-dir --stick-power HUB:PORT --no-stick-power --third-vote-port --third-vote-hostkey   (docs/DESIGN.md)
 #   --third-vote A.B.C.D     not a VM: a third vote for a cluster of two nodes, from a machine at that address, where
 #                            this same command went first (there it sets up the vote, and prints the line for here).
 #
@@ -35,7 +35,8 @@ set -uo pipefail
 # Env for the tests (tests/fake-node.sh; nothing a user sets). Where this node's things are: ZRADIO_VM_KIT (the kit's
 # folder), ZRADIO_VM_SYS (/sys/bus/usb/devices), ZRADIO_VM_NET (/sys/class/net), ZRADIO_VM_PVE (/etc/pve),
 # ZRADIO_VM_CACHE (the image cache), ZRADIO_VM_KEYS (root's authorized_keys), ZRADIO_VM_IMAGE_KEY (the key the image's
-# checksum list must be signed with). ZRADIO_VM_ASK=1: ask as on a terminal.
+# checksum list must be signed with), ZRADIO_VM_ETC (/etc) and ZRADIO_VM_MODULES (/sys/module), for the node's own
+# Bluetooth driver. ZRADIO_VM_ASK=1: ask as on a terminal.
 # ZRADIO_VM_WAIT, ZRADIO_VM_POLL: the seconds between two looks at a VM, and at a command in it or at the votes.
 # For --third-vote (host/qdevice.sh): ZRADIO_VM_SSH_DIR (root's .ssh), ZRADIO_VM_QDEV_DB (a node's certificates for
 # the vote), ZRADIO_VM_QNETD_PORT (the vote's TCP port).
@@ -44,6 +45,8 @@ KIT=${ZRADIO_VM_KIT:-$HERE}
 SYS=${ZRADIO_VM_SYS:-/sys/bus/usb/devices}
 NETSYS=${ZRADIO_VM_NET:-/sys/class/net}
 PVE=${ZRADIO_VM_PVE:-/etc/pve}
+ETC=${ZRADIO_VM_ETC:-/etc}
+MODS=${ZRADIO_VM_MODULES:-/sys/module}
 CACHE=${ZRADIO_VM_CACHE:-/var/lib/vz/template/cache}
 WAIT=${ZRADIO_VM_WAIT:-5}
 IMAGE_NAME=resolute-server-cloudimg-amd64.img
@@ -70,7 +73,7 @@ fi
 . "$HERE/host/lib.sh"
 
 # ----------------------------------------------------------------------------------------------------- the answers
-NAME="" ROLE="" SELF="" PEER="" VIP="" VRID="" PRIORITY="" BRIDGE="" PAIR_BRIDGE="" GATEWAY="" PAIR_MAC="" VMID="" STORAGE="" SNIP=local
+NAME="" ROLE="" SELF="" PEER="" VIP="" VRID="" PRIORITY="" BRIDGE="" PAIR_BRIDGE="" GATEWAY="" PAIR_MAC="" BT="" VMID="" STORAGE="" SNIP=local
 MEMORY=2048 CORES=2 DISK=8G NOPOWER=0 KEYS=${ZRADIO_VM_KEYS:-/root/.ssh/authorized_keys} FIRST=0 START=0 NORADIOS=0 NOUSB=0
 IMAGE_DIR=https://cloud-images.ubuntu.com/resolute/current
 USBMAPS=() POWER=() EXTRA=() STICKS=0 JOIN="" PAIR=1 PASS=() UPDATE="" THIRD=0 VOTE="" VOTE_PORT=22 VOTE_HOSTKEY=""
@@ -101,6 +104,7 @@ while [ $# -gt 0 ]; do
   --allow-no-radios) NORADIOS=1; PASS+=("$1"); shift;; --no-usb) NOUSB=1; PASS+=("$1"); shift;;
   --name) NAME=$2; shift 2;; --initial-role) ROLE=$2; shift 2;; --self) SELF=$2; shift 2;; --peer) PEER=$2; shift 2;; --vip) VIP=$2; shift 2;; --vrid) VRID=$2; shift 2;;
   --priority) PRIORITY=$2; shift 2;; --bridge) BRIDGE=$2; shift 2;; --pair-bridge) PAIR_BRIDGE=$2; shift 2;; --gateway) GATEWAY=$2; shift 2;; --join) JOIN=$2; shift 2;; --update) UPDATE=$2; shift 2;;
+  --bluetooth) BT=yes; shift;; --no-bluetooth) BT=no; shift;;
   --pair-mac) PAIR_MAC=$2; PASS+=("$1" "$2"); shift 2;; --vmid) VMID=$2; PASS+=("$1" "$2"); shift 2;; --storage) STORAGE=$2; PASS+=("$1" "$2"); shift 2;; --snippets) SNIP=$2; PASS+=("$1" "$2"); shift 2;;
   --memory) MEMORY=$2; PASS+=("$1" "$2"); shift 2;; --cores) CORES=$2; PASS+=("$1" "$2"); shift 2;; --disk) DISK=$2; PASS+=("$1" "$2"); shift 2;; --stick-power) POWER+=("$2"); PASS+=("$1" "$2"); shift 2;; --no-stick-power) NOPOWER=1; PASS+=("$1"); shift;;
   --third-vote) THIRD=1; VOTE=$2; shift 2;; --third-vote-port) VOTE_PORT=$2; shift 2;; --third-vote-hostkey) VOTE_HOSTKEY=$2; shift 2;;

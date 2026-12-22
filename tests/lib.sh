@@ -11,6 +11,9 @@ export ZRADIO_USB_IDS_SOURCE="$TESTS_DIR/fixtures/ha-core"
 export ZRADIO_INSTALL_SYSCTL=true      # never the real sysctl: a run as root would change this machine's kernel settings
 PASS=0; FAIL=0
 T=$(mktemp -d "${TMPDIR:-/tmp}/zradio-test.XXXXXX") && [ -d "$T" ] || { echo "lib.sh: no temp dir (mktemp failed)" >&2; exit 2; }; trap 'rm -rf "$T"' EXIT
+# never this machine's own /etc/modprobe.d or kernel modules (install.sh keeps a node's Bluetooth driver off): a folder
+# of the test's, for every test that does not name its own (tests/fake-node.sh does, per node)
+export ZRADIO_VM_ETC="$T/.etc" ZRADIO_VM_MODULES="$T/.modules"
 check() { # check <name> <command…>: one PASS or FAIL line
   local name="$1"; shift
   if "$@"; then PASS=$((PASS + 1)); printf '  PASS  %s\n' "$name"; else FAIL=$((FAIL + 1)); printf '  FAIL  %s\n' "$name"; fi

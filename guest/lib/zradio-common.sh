@@ -26,6 +26,10 @@ ZR_ZUI_IMAGE=docker.io/zwavejs/zwave-js-ui:11.27.0@sha256:0f3ad23ccf5ff2256ad8cc
 # never pulled then (a sync must not depend on the internet, nor take whatever a tag points at that day); as root for
 # the stick, with no capability but the one that opens a device file whatever its owner; it can gain none.
 ZR_ZUI_RUN_OPTS="--pull=never --cap-drop=all --cap-add=DAC_OVERRIDE --security-opt no-new-privileges"
+# btproxy (github.com/yuzi-co/btproxy), which serves a VM's Bluetooth adapter to Home Assistant (BLUETOOTH=yes): a
+# release by its version AND by the sha256 of its amd64 .deb on GitHub's release page. The installer installs that
+# file and no other. A release is taken here after it ran on a pair (tests/check-pins.sh says when there is one).
+ZR_BTPROXY=0.11.0@sha256:de4f2dfef47e94334f9faf3bfd6241db314b7a0977fcc916f10dd6c993e5271a
 ZR_LOG_MAX=400          # a journal line is cut here: the longest the tools write (a sync's identities) fits
 ZR_RF_TRIES=4           # SetRFReceiveMode tries: right after power-on a Z-Wave stick answers CAN for about 5 s
 ZR_RF_PAUSE=3           # s between two of those tries
@@ -36,7 +40,7 @@ zr_kv_only() { # zr_kv_only <file>: 0 when every line is blank, a comment, or KE
   odd=$(grep -vE '^[[:space:]]*(#.*)?$' "$1" | grep -vE '^[A-Z][A-Z0-9_]*=[A-Za-z0-9./:_@+-]*$' | head -1) || true
   [ -z "$odd" ]
 }
-ZR_CONF_KEYS="NAME SELF PEER VIP VRID PRIORITY IFACE ZWAVE_PORT ZIGBEE_PORT SYNC_AT SYNC_TZ ELECTION ELECTION_WAIT ZUI_IMAGE ZIGPY_VERSION"
+ZR_CONF_KEYS="NAME SELF PEER VIP VRID PRIORITY IFACE ZWAVE_PORT ZIGBEE_PORT SYNC_AT SYNC_TZ ELECTION ELECTION_WAIT ZUI_IMAGE ZIGPY_VERSION BLUETOOTH"
 ZR_RADIOS_KEYS="ZWAVE ZWAVE_FAMILY ZWAVE_TTY ZWAVE_BAUD ZWAVE_FLOW ZIGBEE ZIGBEE_FAMILY ZIGBEE_TTY ZIGBEE_BAUD ZIGBEE_FLOW"
 zr_keys_only() { # zr_keys_only <file> "<keys>": 0 when every KEY of the file is one of those; else 1, the first other in ZR_ODD
   local k; ZR_ODD=""
@@ -55,11 +59,12 @@ zr_ip4() { # zr_ip4 <text>: 0 for a dotted IPv4 host address, 1-223 first, not 1
 zr_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]; }
 
 zr_load_conf() { # the pair's conf into NAME SELF PEER VIP VRID PRIORITY IFACE ZWAVE_PORT ZIGBEE_PORT SYNC_AT SYNC_TZ
-  #                ELECTION ELECTION_WAIT ZUI_IMAGE ZIGPY_VERSION
+  #                ELECTION ELECTION_WAIT ZUI_IMAGE ZIGPY_VERSION BLUETOOTH
   NAME="" SELF="" PEER="" VIP="" VRID="" PRIORITY="" IFACE=""
   ZWAVE_PORT=6639 ZIGBEE_PORT=6638 SYNC_AT=04:30 SYNC_TZ="" ELECTION=observe ELECTION_WAIT=60
   ZUI_IMAGE=$ZR_ZUI_IMAGE
   ZIGPY_VERSION=2.0.0
+  BLUETOOTH=no
   [ -r "$ZR_CONF" ] || { ZR_ERR="no $ZR_CONF (copy zradio.conf.example there and fill it in)"; return 1; }
   zr_kv_only "$ZR_CONF" \
     || { ZR_ERR="$ZR_CONF holds a line that is not KEY=value (it is sourced: nothing else may be in it)"; return 1; }
@@ -95,6 +100,7 @@ zr_load_conf() { # the pair's conf into NAME SELF PEER VIP VRID PRIORITY IFACE Z
     || { ZR_ERR="ZUI_IMAGE '$ZUI_IMAGE': registry/name:tag, or registry/name:tag@sha256:<64 hex digits> (a pinned release)"; return 1; }
   [[ "$ZIGPY_VERSION" =~ ^[0-9]+(\.[0-9a-z]+){1,3}$ ]] \
     || { ZR_ERR="ZIGPY_VERSION '$ZIGPY_VERSION': a zigpy-cli release, like 2.0.0 (a pinned version)"; return 1; }
+  case "$BLUETOOTH" in yes|no) ;; *) ZR_ERR="BLUETOOTH '$BLUETOOTH': yes (this VM has a Bluetooth adapter to serve) or no"; return 1;; esac
   return 0
 }
 

@@ -7,7 +7,9 @@
 # First of all, this node's own part: the kit's hookscript, this VM's stick power and its helper (host/hook.sh), and
 # its sticks named directly (host=) where kit 0.1.0 had named them through USB mappings. It needs no answer from any
 # VM, so it is put right on a VM that is stopped too; the stick lines are changed only on a stopped one — stopped as its
-# node says now (vm_state), not as the cluster's list has it.
+# node says now (vm_state), not as the cluster's list has it. For a VM with a Bluetooth adapter the node's own
+# Bluetooth driver is kept off (bt_driver_off), and on a running one the adapter is put into the VM when QEMU does
+# not have it (bt_look): before the VM's installer, so that its kernel has seen the adapter, and after it.
 # A VM on another base than the kit's (a Debian VM of a kit before 2026-12) is not updated: this kit's installer is
 # for Ubuntu. It keeps its kit and stays in the pair until it is built again.
 
@@ -34,10 +36,12 @@ print(s.get("path", "") if "snippets" in s.get("content", "").split(",") else ""
 power_check "$UNAME" "$(vm_sticks "$UVMID")"
 [ $FAILS -eq 0 ] || { echo "== $FAILS FAIL — nothing was changed =="; exit 1; }
 hook_setup "$UVMID" "$UNAME" yes || { echo "== $FAILS FAIL =="; exit 1; }
+bt_driver_off "$UVMID" "$UNAME" || { echo "== $FAILS FAIL =="; exit 1; }
 URUN=yes; [ "$(vm_state "$NODE" "$UVMID")" != stopped ] || URUN=no      # asked of the node: the cluster's list lags a shutdown and a start
 UPOWER=no; { [ ${#POWER[@]} -gt 0 ] || { [ $NOPOWER = 0 ] && grep -q '^POWER_PORTS=.' "$SNIPDIR/zradio-hook-$UVMID.conf" 2>/dev/null; }; } && UPOWER=yes
 helper_setup "$UVMID" "$UNAME" "$URUN" "$UPOWER"
 HOST_CHANGES=$HOOK_CHANGES
+bt_look "$UVMID" "$UNAME" "$URUN"
 usb_host_lines "$UVMID" "$UNAME" "$URUN" || { echo "== $FAILS FAIL =="; exit 1; }
 HOST_CHANGES=$((HOST_CHANGES + USB_CHANGES))
 # the pair: this VM, and the one on another node (when there is exactly one)
@@ -57,6 +61,13 @@ ha_say() { [ -z "$HA" ] || ha_lines $HA; }
 kit_line() { # the run's last line: who runs this kit now, and who was left on another base
   case ${#ONKIT[@]} in 0) printf 'no VM runs %s' "$KIT_VERSION";; 1) printf '%s runs %s' "${ONKIT[0]}" "$KIT_VERSION";; *) printf '%s run %s' "${ONKIT[*]}" "$KIT_VERSION";; esac
   [ ${#OTHERBASE[@]} -eq 0 ] || printf '; not updated, on another base: %s' "${OTHERBASE[*]}"
+}
+bt_end() { # bt_end [again]: this node's running VM and its Bluetooth, at a run's end: the adapter in the VM (looked at
+  # again after the VM's installer ran), and whether the VM serves it
+  [ $RUN = 1 ] && [ "$URUN" = yes ] && grep -q '^BLUETOOTH=.' "$SNIPDIR/zradio-hook-$UVMID.conf" 2>/dev/null || return 0
+  [[ " ${ONKIT[*]-} " == *" $UNAME "* ]] || return 0
+  [ "${1:-}" != again ] || bt_look "$UVMID" "$UNAME" "$URUN"
+  bt_up "$NODE" "$UVMID" "$UNAME"
 }
 # what each one runs now
 TODO=() STOPPED=() OTHERBASE=() ONKIT=() SERVES="" HA=""      # HA: what ha_lines takes, from the first VM that answers
@@ -90,6 +101,7 @@ done
 [ $FAILS -eq 0 ] || { echo "== $FAILS FAIL — no VM's kit was changed$([ $RUN = 0 ] || [ "$HOST_CHANGES" = 0 ] || echo " (this node's hookscript is in place)") =="; exit 1; }
 
 if [ ${#TODO[@]} -eq 0 ] && { [ "$HOST_CHANGES" = 0 ] || [ $RUN = 1 ]; }; then
+  bt_end
   if [ ${#STOPPED[@]} -gt 0 ]; then echo "== done on $NODE; not looked at, because not running: ${STOPPED[*]} =="
   else echo "== up to date: $(kit_line) =="; fi
   ha_say
@@ -119,6 +131,7 @@ for t in "${TODO[@]}"; do
   fi
 done
 [ $FAILS -eq 0 ] || { echo "== $FAILS FAIL =="; exit 1; }
+bt_end again      # after the VM's installer: with the adapter's firmware in the VM, its kernel can take the adapter
 echo "== done: $(kit_line) =="
 ha_say
 exit 0

@@ -55,13 +55,21 @@
 #      And the floating address is made to outlive systemd-networkd: a drop-in beside the .network file of the pair's
 #      interface, KeepConfiguration=static, put in force with `networkctl reload` (keep_address below says why).
 #   7. this VM's sync key (made if missing) and its two PUBLIC keys, with the line to run on the other VM.
+#   8. with BLUETOOTH=yes (the node passed a USB Bluetooth adapter through): the adapter's firmware package (this VM's
+#      kernel is the one that loads it: the node's own is kept off the adapter), btproxy at
+#      the kit's pin (its .deb from GitHub, installed only when its sha256 is the pinned one), a key of its own made
+#      before it first listens (/etc/btproxy/key, 0600), its settings with that key (it listens on SELF, port 6053,
+#      and a setting it refuses stops it: it would otherwise run without). It is enabled
+#      and STARTED, in the pair or not: Bluetooth is no part of the pair, both VMs serve theirs all the time. Whether
+#      it serves the adapter is read from its listening port, and said (a WARN line, never a FAIL: the radios do not wait).
 # Refused before anything is changed: not root; a missing sibling file; a conf that does not check (a key that is not
 # one of its own; a time systemd does not take: systemd-analyze calendar).
 # Tests: tests/t-install.sh. Env for the tests: ZRADIO_INSTALL_ROOT (a prefix for every path written),
 # ZRADIO_INSTALL_DETECT, ZRADIO_INSTALL_ZIGPY_SETUP (called with the venv's folder and the release),
 # ZRADIO_INSTALL_WATCHDOG (the device), ZRADIO_INSTALL_SYSCTL, ZRADIO_INSTALL_HOSTKEY (this VM's public host key),
 # ZRADIO_INSTALL_RESTART_WAIT (s to wait for a running sync before a restart), ZRADIO_IP (the `ip` command), and
-# systemctl / apt-get / dpkg-query / keepalived / podman / systemd-analyze / networkctl on PATH.
+# systemctl / apt-get / dpkg-query / keepalived / podman / systemd-analyze / networkctl on PATH; for step 8 also journalctl, curl,
+# dpkg and modprobe, ZRADIO_INSTALL_HCI (the folder of the kernel's Bluetooth adapters) and ZRADIO_SS (the `ss` command).
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 R=${ZRADIO_INSTALL_ROOT:-}
@@ -508,6 +516,89 @@ if [ $RUN = 1 ]; then
     fi
   else bad "zradio-sync keys: $K"; fi
 else would "zradio-sync keys (make the sync key if missing; print the line the other VM runs to trust this one)"; fi
+if [ "$BLUETOOTH" = yes ]; then
+  echo "== 8. Bluetooth: this VM's adapter, for Home Assistant =="
+  # btproxy serves the adapter to Home Assistant as an ESPHome Bluetooth proxy. docs/DESIGN.md, "Bluetooth".
+  BT_VER=${ZR_BTPROXY%%@*}; BT_SHA=${ZR_BTPROXY##*:}; BT_KEY=/etc/btproxy/key; BT_PORT=6053; BT_NEW=0
+  BT_URL="https://github.com/yuzi-co/btproxy/releases/download/v$BT_VER/btproxy-linux-amd64.deb"
+  # The adapter's firmware. Ubuntu's cloud image carries none, and most adapters do nothing without theirs. The kernel's
+  # log of this boot names the file it missed, in the firmware loader's words or the driver's own (btintel asks the
+  # loader not to speak); the file's folder says which of Ubuntu's packages holds it.
+  # A Realtek adapter needs no missed file to be known: its driver says who it is first ("hci0: RTL: examining …").
+  # That matters for one that comes with firmware in it (loaded by the node's kernel, or by this VM before a reboot):
+  # the driver tells it to drop that and start over, and asks for no file until it is back [reference pair,
+  # 2026-12-20: three rounds, no file asked for, no package installed, and nothing to load once the adapter stayed].
+  klog=$(journalctl -k -b -o cat --no-pager 2>/dev/null)
+  dirs=$(printf '%s\n' "$klog" | grep -E '[Bb]luetooth:? hci[0-9]+: .*(not found|failed|Failed to load)' | grep -oE '[a-z0-9_]+/[A-Za-z0-9._-]+' | cut -d/ -f1)
+  ! grep -qE '[Bb]luetooth:? hci[0-9]+: RTL: ' <<< "$klog" || dirs="$dirs"$'\n'rtl_bt
+  for d in $(printf '%s\n' "$dirs" | sort -u); do
+    case "$d" in rtl_bt) p=linux-firmware-realtek;; intel) p=linux-firmware-intel-wireless;; mediatek) p=linux-firmware-mediatek;;
+      qca|ar3k) p=linux-firmware-qualcomm-wireless;;       # (Ubuntu 26.04's Contents index, 2026-12; Broadcom's are mostly in no package)
+      *) warn "the kernel looked for the adapter's firmware in $d/, and the kit knows no package for that folder (journalctl -k | grep -i firmware)"; continue;; esac
+    if installed "$p"; then ok "$p is installed (the adapter's firmware)"
+    elif pkg "$p" && [ $RUN = 1 ]; then      # the driver again, so that the adapter takes the firmware without a reboot
+      if modprobe -r btusb 2>/dev/null && modprobe btusb 2>/dev/null; then ok "the adapter's driver (btusb) was loaded again: it takes its firmware now"; [ -n "$R" ] || sleep 2
+      else warn "the adapter's driver (btusb) could not be loaded again: the adapter takes its firmware at this VM's next boot"; fi
+    fi
+  done
+  have=""; ! installed btproxy || have=$(dpkg-query -W -f '${Version}' btproxy 2>/dev/null)
+  if [ "$have" = "$BT_VER" ]; then ok "btproxy $BT_VER is installed"
+  elif [ $RUN = 0 ]; then would "download btproxy $BT_VER's package ($BT_URL), and install it when its sha256 is the one the kit pins${have:+ (in place of $have)}"
+  elif ! curl -fsSL --max-time 120 -o "$TMP/btproxy.deb" "$BT_URL" 2>/dev/null; then bad "btproxy $BT_VER's package could not be downloaded ($BT_URL): this machine has to reach github.com"
+  elif [ "$(sha256sum < "$TMP/btproxy.deb" | cut -c1-64)" != "$BT_SHA" ]; then bad "what $BT_URL gave is not the package the kit pins (its sha256 is another one): it is not installed"
+  else
+    # a first install starts the service the moment the package is in, before it has its key: masked until it has
+    [ -n "$have" ] || systemctl mask btproxy.service >/dev/null 2>&1
+    if DEBIAN_FRONTEND=noninteractive dpkg -i --force-confold "$TMP/btproxy.deb" >/dev/null 2>&1; then BT_NEW=1; done_ "btproxy $BT_VER installed${have:+ in place of $have}: its package from GitHub, the file the kit pins (sha256)"
+    else bad "dpkg -i did not install btproxy $BT_VER's package"; fi
+  fi
+  # Its key: made here, before btproxy first listens, and it stays in this VM. Home Assistant is given it once, by
+  # whoever adds the device there. (32 random bytes in base64, as ESPHome's api: encryption: key:.)
+  if [ -s "$R$BT_KEY" ]; then ok "btproxy has its key ($BT_KEY)"
+  elif [ $RUN = 0 ]; then would "make btproxy's key ($BT_KEY, 0600)"
+  elif mkdir -p "$R/etc/btproxy" && chmod 700 "$R/etc/btproxy" && (umask 077; head -c 32 /dev/urandom | base64 > "$R$BT_KEY.part") && [ "$(wc -c < "$R$BT_KEY.part")" = 45 ] && mv -f "$R$BT_KEY.part" "$R$BT_KEY"; then
+    CHANGED="$CHANGED $BT_KEY"; done_ "btproxy's key is made ($BT_KEY, 0600): Home Assistant asks for it when the device is added"
+  else bad "btproxy's key could not be made ($BT_KEY)"; fi
+  # Its settings, with the key in them: btproxy's settings file takes "encryption-key" and no key file (it says
+  # "unknown setting", skips the line, and runs WITHOUT a key) [V btproxy 0.11.0 on Ubuntu 26.04]. The file is root's
+  # alone, like the key file it is rendered from. btproxy listens on this VM's pair address alone, like the sticks'
+  # ports on the floating one: with a link of its own between the nodes (--pair-bridge), that is the network Home
+  # Assistant reaches the pair on.
+  dev=$("${ZRADIO_IP:-ip}" -o -4 addr show scope global 2>/dev/null | awk -v a="$SELF" '$3 == "inet" { split($4, x, "/"); if (x[1] == a) { print $2; exit } }')
+  if [ -s "$R$BT_KEY" ] || [ $RUN = 0 ]; then
+    printf '{"listen": "%s:%s", %s"encryption-key": "%s", "update-check": false}\n' "$SELF" "$BT_PORT" "${dev:+\"mdns-iface\": \"$dev\", }" "$(cat "$R$BT_KEY" 2>/dev/null)" > "$TMP/btproxy.json"
+    put "$TMP/btproxy.json" /etc/btproxy/config.json 600
+  fi
+  if [ $RUN = 0 ]; then would "enable and start btproxy.service (in the pair or not: Bluetooth is no part of it)"
+  elif [ $FAILS -ne 0 ] || [ ! -s "$R$BT_KEY" ]; then systemctl unmask btproxy.service >/dev/null 2>&1      # (said above: no start without the package and the key)
+  else
+    systemctl unmask btproxy.service >/dev/null 2>&1; systemctl daemon-reload >/dev/null 2>&1
+    since=$(date '+%Y-%m-%d %H:%M:%S')
+    if ! systemctl enable btproxy.service >/dev/null 2>&1; then bad "systemctl enable btproxy.service failed"
+    elif active btproxy.service && [ $BT_NEW = 0 ] && [[ " $CHANGED " != *" /etc/btproxy/"* ]]; then ok "btproxy is enabled and nothing of it changed: it is not started again ($SELF:$BT_PORT)"
+    elif systemctl restart btproxy.service >/dev/null 2>&1; then
+      [ -n "$R" ] || sleep 2
+      # a setting btproxy does not take is said in its log and skipped: it would go on without its key, or on every address
+      if journalctl -u btproxy.service --since "$since" -o cat --no-pager 2>/dev/null | grep -q 'msg="settings file"'; then
+        systemctl stop btproxy.service >/dev/null 2>&1
+        bad "btproxy does not take a line of /etc/btproxy/config.json (its words: journalctl -u btproxy -n 5). It would run without that setting, which may be its key: it is stopped"
+      else done_ "btproxy is enabled and started: it is to listen on $SELF:$BT_PORT, for a Home Assistant that has its key"; fi
+    else bad "btproxy did not start (journalctl -u btproxy -n 20)"; fi
+    # Does it serve the adapter? Only its listening port says so. Without an adapter it can open, btproxy ends within a
+    # second and systemd starts it again every 5 s: "started" is true in between. And the kernel shows an adapter for
+    # 10 s that it could not set up, so an entry in /sys/class/bluetooth says nothing either [reference pair, 2026-12-20:
+    # both said yes while btproxy had ended 18 times].
+    bt_listens() { local o; o=$("${ZRADIO_SS:-ss}" -ltnH 2>/dev/null); grep -qF " $SELF:$BT_PORT " <<< "$o"; }
+    n=0; until bt_listens; do n=$((n + 1)); [ $n -lt 8 ] && [ -z "$R" ] || break; sleep 5; done
+    if [ $FAILS -ne 0 ]; then :
+    elif bt_listens; then ok "Bluetooth is up: btproxy has the adapter and listens on $SELF:$BT_PORT"
+    else
+      hci=$(for h in "${ZRADIO_INSTALL_HCI:-/sys/class/bluetooth}"/hci[0-9]*; do [ ! -e "$h" ] || printf '%s ' "${h##*/}"; done)
+      warn "Bluetooth is not up: btproxy does not listen on $SELF:$BT_PORT ($([ -n "$hci" ] && echo "the kernel shows ${hci% }, which btproxy cannot open" || echo "the kernel has no Bluetooth adapter in this VM right now")). It is started again every 5 s and listens once the adapter is in this VM with its firmware: the node's hookscript puts an adapter that QEMU lost back within 5 minutes (on the node: journalctl -t zradio). Here: journalctl -u btproxy -n 5; journalctl -k | grep -i bluetooth"
+    fi
+  fi
+  [ $BYNODE = 1 ] || [ $RUN = 0 ] || echo "      In Home Assistant: Settings > Devices & services > Add integration > ESPHome: host $SELF, port $BT_PORT. The key it asks for: cat $BT_KEY"
+fi
 # which kit this VM runs, for a later ./install.sh on the node: the node's stamp when it sent the kit, else made here.
 # Installed last, so that a run that failed does not claim the new kit.
 STAMP="$GEN/kit-version"

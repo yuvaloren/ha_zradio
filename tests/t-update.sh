@@ -166,6 +166,48 @@ pair "$T/v3"; : > "$T/v3/no-helper"; zvm "$T/v3" --stick-power 1-3:2 --stick-pow
 check "the helper does not start: a NOTE that says what is missing until the VM's next start; the update is not failed over it" bash -c '[ "$2" = 0 ] && grep -q "NOTE  attic1.s helper did not start on nodea" "$1/out"' _ "$T/v3" "$RC"
 pair "$T/v4"; stopped "$T/v4"; zvm "$T/v4" --stick-power 1-3:2 --stick-power 2-4:2 --run
 check "a stopped VM: no helper now (its start brings it)" bash -c '! grep -q "^systemd-run" "$1/calls"' _ "$T/v4"
+echo "-- a VM with a Bluetooth adapter (BLUETOOTH= in its hookscript's conf)"
+pair "$T/bt"; echo "usb2: host=0b05:1d70" >> "$T/bt/pve/nodes/nodea/qemu-server/109.conf"; mkdir -p "$T/bt/sys/1-5"; echo 0b05 > "$T/bt/sys/1-5/idVendor"; echo 1d70 > "$T/bt/sys/1-5/idProduct"
+printf '%s\n' "# attic1's stick power" "BLUETOOTH=0b05:1d70" > "$T/bt/store/snippets/zradio-hook-109.conf"; zvm "$T/bt" --stick-power 1-3:2 --stick-power 2-4:2 --run
+check "--stick-power: the adapter is no stick (it hangs off another port, and that is no FAIL); its line stays beside the ports" bash -c '[ "$2" = 0 ] && ! grep -q "is below none of them" "$1/out" && grep -qx "POWER_PORTS=1-3:2 2-4:2" "$1/store/snippets/zradio-hook-109.conf" && grep -qx "BLUETOOTH=0b05:1d70" "$1/store/snippets/zradio-hook-109.conf"' _ "$T/bt" "$RC"; [ "$FAIL" = 0 ] || tail -6 "$T/bt/out"
+zvm "$T/bt" --no-stick-power --run
+check "--no-stick-power: the ports go, the adapter's line stays" bash -c '[ "$2" = 0 ] && ! grep -q POWER_PORTS "$1/store/snippets/zradio-hook-109.conf" && grep -qx "BLUETOOTH=0b05:1d70" "$1/store/snippets/zradio-hook-109.conf"' _ "$T/bt" "$RC"
+pair "$T/bt2"; echo "usb2: host=0b05:1d70" >> "$T/bt2/pve/nodes/nodea/qemu-server/109.conf"; mkdir -p "$T/bt2/sys/1-5"; echo 0b05 > "$T/bt2/sys/1-5/idVendor"; echo 1d70 > "$T/bt2/sys/1-5/idProduct"; zvm "$T/bt2" --stick-power 1-3:2 --stick-power 2-4:2 --run
+check "…(a usb line the conf does not call the Bluetooth adapter is a stick: its port has to be among them)" bash -c '[ "$2" = 1 ] && grep -q "the stick at 1-5 is below none of them" "$1/out"' _ "$T/bt2" "$RC"; [ "$FAIL" = 0 ] || tail -6 "$T/bt2/out"
+echo "-- a VM with a Bluetooth adapter: the node's own Bluetooth driver is kept off, and the adapter is kept in the VM"
+btpair() { # btpair <dir>: the pair, and attic1 (109, on this node) has the node's Bluetooth adapter: its usb line, BLUETOOTH=
+  # in its hookscript conf, the adapter on the bus, and QEMU (this test's own process) has it open. The node's own
+  # driver is loaded. In the VM, btproxy listens (knob: bt-silent, it does not).
+  local d=$1
+  pair "$d"
+  echo "usb2: host=0b05:1d70" >> "$d/pve/nodes/nodea/qemu-server/109.conf"
+  printf '%s\n' "# attic1's stick power" "BLUETOOTH=0b05:1d70" > "$d/store/snippets/zradio-hook-109.conf"
+  mkdir -p "$d/sys/1-3.2.3" "$d/qrun" "$d/proc/$$/fd" "$d/modules/btusb"
+  echo 0b05 > "$d/sys/1-3.2.3/idVendor"; echo 1d70 > "$d/sys/1-3.2.3/idProduct"; echo 1 > "$d/sys/1-3.2.3/busnum"; echo 14 > "$d/sys/1-3.2.3/devnum"
+  echo $$ > "$d/qrun/109.pid"; ln -s "$d/usbdev/001/014" "$d/proc/$$/fd/33"
+  fake "$d/gbin" ss "[ ! -f '$d/bt-silent' ] || exit 0; echo 'LISTEN 0      4096       10.99.0.8:6053      0.0.0.0:*'"
+  : > "$d/calls"
+}
+BTF=etc/modprobe.d/zradio-bluetooth.conf
+btpair "$T/bt1"; zvm "$T/bt1"
+check "report: the file that keeps the node's own driver off, the driver to be taken out now, and the look at the adapter: all WOULD" bash -c '[ "$2" = 0 ] && grep -q "WOULD write $1/$3 (blacklist btusb): nodea.s own kernel must not drive the adapter that attic1.s kernel drives" "$1/out" && grep -q "WOULD take nodea.s Bluetooth driver out of its kernel now (rmmod btusb: that module alone)" "$1/out" && grep -q "WOULD look whether QEMU has attic1.s Bluetooth adapter, and put it into attic1 when it has not" "$1/out"' _ "$T/bt1" "$RC" "$BTF"; [ "$FAIL" = 0 ] || cat "$T/bt1/out"
+check "…and nothing was done: no file, no rmmod, the driver still loaded" bash -c '[ ! -e "$1/$2" ] && ! grep -q "^rmmod" "$1/calls" && [ -d "$1/modules/btusb" ] && grep -q "^REPORT ONLY" "$1/out"' _ "$T/bt1" "$BTF"
+zvm "$T/bt1" --run
+check "--run: the file is written, 0644: comments, and the one line blacklist btusb" bash -c '[ "$2" = 0 ] && [ "$(stat -c %a "$1/$3")" = 644 ] && [ "$(grep -vc "^#" "$1/$3")" = 1 ] && [ "$(tail -n 1 "$1/$3")" = "blacklist btusb" ] && grep -q "DONE  $1/$3: nodea.s own kernel loads no Bluetooth driver" "$1/out"' _ "$T/bt1" "$RC" "$BTF"; [ "$FAIL" = 0 ] || cat "$T/bt1/out"
+check "…the driver is taken out now, with rmmod and nothing wider (no modprobe -r: that takes out what a module used too)" bash -c '[ "$(grep -c "^rmmod" "$1/calls")" = 1 ] && grep -qx "rmmod btusb" "$1/calls" && ! grep -q "^modprobe" "$1/calls" && [ ! -d "$1/modules/btusb" ] && grep -q "DONE  nodea.s Bluetooth driver is out of its kernel (rmmod btusb)" "$1/out"' _ "$T/bt1"
+check "…the adapter is looked at through the hookscript, before the VM's installer and again after it" bash -c 'a=$(grep -n "OK    the Bluetooth adapter 0b05:1d70 is in attic1" "$1/out" | cut -d: -f1 | tr "\n" " "); m=$(grep -n "^== attic1 on nodea ==" "$1/out" | cut -d: -f1); f=$(grep -n "DONE  .*zradio-bluetooth.conf" "$1/out" | cut -d: -f1); set -- $a "$m" "$f"; [ $# = 4 ] && [ "$4" -lt "$1" ] && [ "$1" -lt "$3" ] && [ "$3" -lt "$2" ]' _ "$T/bt1"; [ "$FAIL" = 0 ] || cat "$T/bt1/out"
+check "…and the run says whether the VM serves it: btproxy listens" has "$T/bt1/out" "OK    Bluetooth is up in attic1: btproxy has the adapter and listens for Home Assistant (port 6053)"
+: > "$T/bt1/calls"; zvm "$T/bt1" --run
+check "a second run: the file is as it should be, no driver is loaded, nothing is written or taken out again" bash -c '[ "$2" = 0 ] && grep -q "OK    nodea.s own kernel is kept off Bluetooth adapters: $1/$3" "$1/out" && grep -q "OK    nodea.s kernel has no Bluetooth driver loaded (btusb)" "$1/out" && ! grep -q "^rmmod" "$1/calls" && grep -q "^== up to date: attic1 attic2 run " "$1/out" && grep -q "OK    Bluetooth is up in attic1" "$1/out"' _ "$T/bt1" "$RC" "$BTF"; [ "$FAIL" = 0 ] || cat "$T/bt1/out"
+btpair "$T/bt2"; : > "$T/bt2/rmmod-fail"; zvm "$T/bt2" --run
+check "the driver cannot be taken out (something on the node uses it): a NOTE, not a FAIL, and the update goes on" bash -c '[ "$2" = 0 ] && grep -q "NOTE  nodea.s Bluetooth driver is still in its kernel (rmmod btusb failed" "$1/out" && grep -q "OK    attic1 runs .* now" "$1/out" && [ -f "$1/$3" ]' _ "$T/bt2" "$RC" "$BTF"; [ "$FAIL" = 0 ] || cat "$T/bt2/out"
+btpair "$T/bt3"; rm -rf "$T/bt3/sys/1-3.2.3"; zvm "$T/bt3" --run
+check "the adapter is not in the VM (here: not on the node at all): a NOTE with the hookscript's own words, never a FAIL: the radios do not wait for Bluetooth" bash -c '[ "$2" = 0 ] && grep -q "NOTE  the Bluetooth adapter 0b05:1d70 is NOT in attic1: it is not on this node.s USB .*The radios are not affected" "$1/out" && grep -q "OK    attic1 runs .* now" "$1/out" && ! grep -q "^   FAIL" "$1/out"' _ "$T/bt3" "$RC"; [ "$FAIL" = 0 ] || cat "$T/bt3/out"
+btpair "$T/bt4"; : > "$T/bt4/bt-silent"; zvm "$T/bt4" --run
+check "the adapter is in the VM and btproxy does not listen: said, with what the VM answered" bash -c '[ "$2" = 0 ] && grep -q "NOTE  Bluetooth is NOT up in attic1 (ACTIVE=yes LISTENS=no ADAPTERS=" "$1/out" && ! grep -q "Bluetooth is up" "$1/out"' _ "$T/bt4" "$RC"; [ "$FAIL" = 0 ] || cat "$T/bt4/out"
+pair "$T/bt5"; mkdir -p "$T/bt5/modules/btusb"; zvm "$T/bt5" --run
+check "a VM without an adapter: the node's driver is none of the kit's business (no file, no rmmod, no word of Bluetooth)" bash -c '[ "$2" = 0 ] && [ ! -e "$1/etc/modprobe.d" ] && ! grep -q "^rmmod" "$1/calls" && [ -d "$1/modules/btusb" ] && ! grep -qi bluetooth "$1/out"' _ "$T/bt5" "$RC"
+
 echo "-- a VM on another base than the kit's (a Debian VM of a kit before 2026-12) is not updated"
 pair "$T/ob1"; mkdir -p "$T/ob1/g/110/root/etc"; printf '%s\n' 'PRETTY_NAME="Debian GNU/Linux 13 (trixie)"' 'NAME="Debian GNU/Linux"' 'VERSION_ID="13"' 'ID=debian' > "$T/ob1/g/110/root/etc/os-release"
 mkdir -p "$T/ob1/g/109/root/etc"; printf '%s\n' 'PRETTY_NAME="Ubuntu 26.04.1 LTS"' 'ID=ubuntu' 'ID_LIKE=debian' > "$T/ob1/g/109/root/etc/os-release"; : > "$T/ob1/calls"

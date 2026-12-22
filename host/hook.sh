@@ -28,22 +28,39 @@
 #     with the peer's, and in the peer (the running VM tagged zradio whose keys say SELF = this VM's PEER, and whose
 #     PEER is this VM) with this VM's. Then the link is asked again. A peer that cannot be found, or whose addresses
 #     do not match, is not paired: said once (result=repin-refused), until the link works.
-# `heal-once` is one look.
+# And it looks at one thing on this node, for a VM with a Bluetooth adapter (BLUETOOTH= below):
+#   - the adapter is in the VM. It is not when it left the USB bus and came straight back, which a Realtek adapter
+#     does whenever a kernel finds firmware in it that it did not load itself (Linux's btrtl tells it to drop that and
+#     start over; it is a new USB device a second later). QEMU looks for its devices every 2 s and then often does not
+#     take the new one [reference pair, 2026-12-20: at the first start, and again after three rounds]. So: the adapter
+#     is on this node's bus and this VM's QEMU does not have its device file open -> QEMU's device for it is taken
+#     out and put in again through QEMU's monitor (device_del, device_add), with the words QEMU was started with. At
+#     most 3 times a look; a look that ends without the adapter in the VM says so once (result=bt-out) and the next
+#     try is HEAL_GAP seconds later. The sticks are never touched: only the usb line that names BLUETOOTH. Nothing
+#     is taken out either while this node's own driver has the adapter (bt-node: the two kernels' round would
+#     start again), or where QEMU's files cannot be read this way at all (bt-blind: no USB file of QEMU's is seen
+#     although a stick of the VM is on the bus).
+# `heal-once` is one look. `bluetooth` is the Bluetooth look alone, for a person and for install.sh: it waits for a
+# look that runs, says where the adapter is, and ends with 0 when it is in the VM.
 #
 # Stick power is per VM: zradio-hook-<vmid>.conf beside this script, KEY=value (./install.sh writes it):
 #   POWER_PORTS=1-3:2 2-4:2      hub:port, as uhubctl names them. A USB 3 hub is two hubs: name the port on both.
 #   WAIT=60                      seconds a start waits for the sticks
 #   CYCLE_AFTER=25               seconds after which the ports are switched off and on
 #   HEAL_MAX=3  HEAL_GAP=900     the helper's power cycles in 24 hours at most, and the seconds between two
+#   BLUETOOTH=0b05:1d70          the VM's Bluetooth adapter, as its usb line names it (host=…). It is no stick: a start
+#                                does not wait for it, and another VM that holds it refuses no start. The helper
+#                                keeps it in the VM (above)
 #   REPIN=1                      0: the helper never pairs the two VMs again (a person does: install.sh, or zradio-sync
 #                                keys / trust by hand)
 # A port is switched through the kernel's file for it (…/<hub>-port<n>/disable, Linux 6.0 and later), the one uhubctl
 # writes. Whether that cuts the stick's power or only disconnects it is the hub's doing; the kit cannot see which.
 # Every run leaves a line in the node's journal (journalctl -t zradio): event=hook result=… vm=… phase=…
-# Tests: tests/t-hook.sh. Env for them, as install.sh's: ZRADIO_VM_SYS, ZRADIO_VM_PVE; ZRADIO_HOOK_RUN, ZRADIO_HOOK_QEMU.
+# Tests: tests/t-hook.sh. Env for them, as install.sh's: ZRADIO_VM_SYS, ZRADIO_VM_PVE; ZRADIO_HOOK_RUN, ZRADIO_HOOK_QEMU;
+# ZRADIO_HOOK_PROC and ZRADIO_HOOK_USBDEV (the kernel's /proc and /dev/bus/usb, for the Bluetooth look).
 set -uo pipefail
 VMID=${1:-}; PHASE=${2:-}
-case "$PHASE" in pre-start|post-start|post-stop|heal|heal-once) ;; *) exit 0;; esac
+case "$PHASE" in pre-start|post-start|post-stop|heal|heal-once|bluetooth) ;; *) exit 0;; esac
 [[ "$VMID" =~ ^[0-9]+$ ]] || exit 0
 SYS=${ZRADIO_VM_SYS:-/sys/bus/usb/devices}
 CONFS="${ZRADIO_VM_PVE:-/etc/pve}/nodes/$(hostname -s)/qemu-server"
@@ -51,9 +68,10 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 CONF="$HERE/zradio-hook-$VMID.conf"
 HEAL_RUN=${ZRADIO_HOOK_RUN:-/run/zradio-hook}      # the helper's own notes (this boot's): the cycles it made, what it said
 QRUN=${ZRADIO_HOOK_QEMU:-/run/qemu-server}      # <vmid>.pid: a running VM's QEMU process (Proxmox writes it)
+PROC=${ZRADIO_HOOK_PROC:-/proc}; USBDEV=${ZRADIO_HOOK_USBDEV:-/dev/bus/usb}      # that process's open files; a USB device's file
 conf() { local v; v=$(sed -n "s/^$1=//p" "$CONF" 2>/dev/null | tail -1); echo "${v:-$2}"; }      # conf <KEY> <default>
 num() { local v; v=$(conf "$1" "$2"); [[ "$v" =~ ^[0-9]+$ ]] && echo "$v" || echo "$2"; }         # num <KEY> <default>
-POWER_PORTS=$(conf POWER_PORTS ""); WAIT=$(num WAIT 60); CYCLE_AFTER=$(num CYCLE_AFTER 25)
+POWER_PORTS=$(conf POWER_PORTS ""); BLUETOOTH=$(conf BLUETOOTH ""); BLUETOOTH=${BLUETOOTH,,}; WAIT=$(num WAIT 60); CYCLE_AFTER=$(num CYCLE_AFTER 25)
 HEAL_MAX=$(num HEAL_MAX 3); HEAL_GAP=$(num HEAL_GAP 900); HEAL_EVERY=$(num HEAL_EVERY 300); REPIN=$(num REPIN 1)
 vm_name() { local n; n=$(sed -n '/^\[/q; s/^name: *//p' "$CONFS/$1.conf" 2>/dev/null | head -1); echo "${n:-VM $1}"; }
 NAME=$(vm_name "$VMID")
@@ -96,7 +114,7 @@ where() { # where <vid:pid or -> <bus-port or ->: "<bus-port> <vid:pid>" of that
 }
 DEVS=""
 # (the USB side is read for a start and for stick power only: a helper without stick power asks Proxmox nothing here)
-if [ "$PHASE" = pre-start ] || [ -n "$POWER_PORTS" ]; then read_maps; DEVS=$(devices_of "$VMID"); fi
+if [ "$PHASE" = pre-start ] || [ -n "$POWER_PORTS" ]; then read_maps; DEVS=$(devices_of "$VMID" | awk -v b="$BLUETOOTH" 'b == "" || ($1 != b && $2 != b)'); fi
 all_there() { # 0 when every stick of this VM is on the bus; else 1, and what is missing is printed
   local id path out=""
   while read -r id path; do
@@ -202,7 +220,116 @@ for r in rs:
   else refuse still-broken "paired again, but the link still does not work: $(in_vm /usr/local/sbin/zradio-sync link-status | head -1)"; fi
   return 0
 }
-heal_once() { # one look of the helper: the sync link (re-paired when the peer's host key changed), and the sticks' power
+bt_at() { # the bus-port of this VM's Bluetooth adapter on this node's bus; 1 when it is not there
+  local at
+  if [[ "$BLUETOOTH" == *:* ]]; then at=$(where "$BLUETOOTH" -); else at=$(where - "$BLUETOOTH"); fi || return 1
+  echo "${at%% *}"
+}
+bt_in_vm() { # bt_in_vm <bus-port>: this VM's QEMU has that device open: its file in /dev/bus/usb is among the process's
+  # open files. (A device QEMU lost stays open under its old number, which is no file any more: that is not this one.)
+  local p b n node f
+  p=$(cat "$QRUN/$VMID.pid" 2>/dev/null); b=$(cat "$SYS/$1/busnum" 2>/dev/null); n=$(cat "$SYS/$1/devnum" 2>/dev/null)
+  [[ "$p" =~ ^[0-9]+$ ]] && [[ "$b" =~ ^[0-9]+$ ]] && [[ "$n" =~ ^[0-9]+$ ]] || return 1
+  node=$(printf '%s/%03d/%03d' "$USBDEV" "$((10#$b))" "$((10#$n))")
+  for f in "$PROC/$p/fd"/*; do [ "$(readlink "$f" 2>/dev/null)" != "$node" ] || return 0; done
+  return 1
+}
+bt_blind() { # this look cannot tell here: this VM's QEMU has no USB device file open at all, although another USB device
+  # of the VM (a stick its config names by host=) is on this node's bus, which QEMU holds whenever the VM runs. Then
+  # QEMU's files are not to be read the way this script reads them, and "not open" says nothing about the adapter.
+  local p f line v at
+  p=$(cat "$QRUN/$VMID.pid" 2>/dev/null)
+  for f in "$PROC/$p/fd"/*; do case "$(readlink "$f" 2>/dev/null)" in "$USBDEV"/*) return 1;; esac; done
+  while read -r line; do
+    case "$line" in *host=*) ;; *) continue;; esac
+    v=${line##*host=}; v=${v%%,*}; v=${v//0x/}; v=${v,,}; [ "$v" != "$BLUETOOTH" ] || continue
+    if [[ "$v" == *:* ]]; then at=$(where "$v" -); else at=$(where - "$v"); fi && [ -n "$at" ] && return 0
+  done < <(usb_lines "$VMID")
+  return 1
+}
+mon() { pvesh create "/nodes/$(hostname -s)/qemu/$VMID/monitor" --command "$1" 2>/dev/null; }      # mon <a line for QEMU's monitor>: its answer
+bt_replug() { # QEMU's device for the adapter, taken out of this VM and put in again as QEMU was started with it. 1, and why
+  # in BT_WHY, when that could not be done. Nothing else of the VM is touched: the device is the one usb line that names
+  # BLUETOOTH, and the words are that line's own in QEMU's command line (usb-host,…,id=usbN).
+  local n="" line v p args t=0
+  while read -r line; do
+    case "$line" in *host=*) v=${line##*host=}; v=${v%%,*}; v=${v//0x/}; [ "${v,,}" != "$BLUETOOTH" ] || n=${line%%:*};; esac
+  done < <(usb_lines "$VMID")
+  [[ "$n" =~ ^usb[0-9]+$ ]] || { BT_WHY="no usb line of $NAME names $BLUETOOTH"; return 1; }
+  p=$(cat "$QRUN/$VMID.pid" 2>/dev/null)
+  args=$(tr '\0' '\n' < "$PROC/$p/cmdline" 2>/dev/null | grep -E "^usb-host,(.*,)?id=$n(,.*)?\$" | head -1)
+  [ -n "$args" ] || { BT_WHY="QEMU was not started with $n (the line was added to the running VM): a stop and a start of $NAME puts the adapter in"; return 1; }
+  mon "device_del $n" >/dev/null
+  while grep -qE "ID: ${n}[[:space:]]*\$" <<< "$(mon "info usb")"; do
+    t=$((t + 1)); [ $t -lt 10 ] || { BT_WHY="QEMU did not let go of $n within 10 s (device_del)"; return 1; }; sleep 1
+  done
+  mon "device_add $args" >/dev/null
+  grep -qE "ID: ${n}[[:space:]]*\$" <<< "$(mon "info usb")" || { BT_WHY="QEMU did not take $n again (device_add $args): the next look tries again"; return 1; }
+}
+bt_heal() { # bt_heal [wait]: the Bluetooth look. 0: the adapter is in the VM; 1: it is not, and BT_WHY says why; 2: nothing
+  # to look at (no adapter in the conf, the VM does not run, or another look runs). wait: a person or install.sh asks:
+  # a look that runs is waited for, and the pause after a look that gave up does not count.
+  local rc
+  BT_WHY=""
+  [ -n "$BLUETOOTH" ] && vm_runs || return 2
+  mkdir -p "$HEAL_RUN" 2>/dev/null || return 2
+  exec 8> "$HEAL_RUN/$VMID.bt.lock" || return 2                # one look at a time: the helper's, and one that was asked for
+  if [ "${1:-}" = wait ]; then flock -w 150 8 || { exec 8>&-; BT_WHY="another look ran for 150 s"; return 1; }
+  else flock -n 8 || { exec 8>&-; return 2; }; fi
+  bt_look "${1:-}"; rc=$?
+  exec 8>&-
+  return $rc
+}
+bt_look() { # bt_heal's look itself
+  local at k=0 i=0 now last seen="$HEAL_RUN/$VMID.bt" gave="$HEAL_RUN/$VMID.bt-gave-up"
+  bt_said() { [ "$(cat "$seen" 2>/dev/null)" = "$1" ] && return 1; echo "$1" > "$seen"; }      # one line in the journal per state
+  bt_out() { date +%s > "$gave"; ! bt_said "out $1" || note bt-out "adapter=$BLUETOOTH at=$at replugs=$k — $BT_WHY: the next try is in $HEAL_GAP s"; }
+  while :; do
+    if ! at=$(bt_at); then
+      BT_WHY="it is not on this node's USB"
+      ! bt_said absent || note bt-absent "adapter=$BLUETOOTH — not on this node's USB: nothing to put into $NAME"
+      return 1
+    fi
+    i=$((i + 1))
+    if [ $i -gt 12 ]; then BT_WHY="it does not stay in $NAME (it came and went $i times in this look)"; bt_out flaps; return 1; fi
+    if bt_in_vm "$at"; then
+      [ $k -gt 0 ] || { rm -f "$seen" "$gave"; return 0; }
+      # put in a moment ago. A VM's kernel that finds firmware in it makes it start over once more: one more look
+      sleep 15
+      if at=$(bt_at) && bt_in_vm "$at"; then
+        rm -f "$seen" "$gave"; note bt-in "adapter=$BLUETOOTH at=$at replugs=$k — QEMU had let go of it: taken out of $NAME and put in again"
+        return 0
+      fi
+      continue
+    fi
+    sleep 6                                                # QEMU looks for its devices every 2 s by itself
+    at=$(bt_at) || continue
+    ! bt_in_vm "$at" || continue
+    # this node's own kernel drives it: putting it into the VM would start the two kernels' round again (the header)
+    case "$(readlink "$SYS/$at:1.0/driver" 2>/dev/null)" in */btusb)
+      BT_WHY="this node's own Bluetooth driver has it (btusb): install.sh keeps that driver off a node whose radio VM has the adapter (/etc/modprobe.d/zradio-bluetooth.conf)"
+      ! bt_said node || note bt-node "adapter=$BLUETOOTH at=$at — $BT_WHY"
+      return 1;; esac
+    if bt_blind; then
+      BT_WHY="this VM's QEMU shows no USB device file at all, though a stick of $NAME is on this node's USB: whether it has the adapter cannot be read here, and nothing is taken out"
+      ! bt_said blind || note bt-blind "adapter=$BLUETOOTH at=$at — $BT_WHY"
+      return 1
+    fi
+    if [ $k -ge 3 ]; then BT_WHY="on this node's USB and not in $NAME after $k tries"; bt_out tries; return 1; fi
+    if [ $k = 0 ] && [ "$1" != wait ]; then
+      now=$(date +%s); last=$(cat "$gave" 2>/dev/null)
+      if [[ "$last" =~ ^[0-9]+$ ]] && [ $((now - last)) -lt "$HEAL_GAP" ]; then BT_WHY="a look gave up less than $HEAL_GAP s ago"; return 1; fi
+    fi
+    k=$((k + 1))
+    if ! bt_replug; then
+      ! bt_said "fail $BT_WHY" || note bt-fail "adapter=$BLUETOOTH at=$at — $BT_WHY"
+      return 1
+    fi
+    sleep 3
+  done
+}
+heal_once() { heal_vm; bt_heal; return 0; }      # one look of the helper
+heal_vm() { # the sync link (re-paired when the peer's host key changed), and the sticks' power
   local out want kind since now last n o link seen="$HEAL_RUN/$VMID.said" log="$HEAL_RUN/$VMID.cycles" ask=""
   [ -z "$POWER_PORTS" ] || ask="echo @@power; /usr/local/sbin/zradio-serve power-wanted 2>/dev/null; "
   [ "$REPIN" = 0 ] || ask="${ask}echo @@link; /usr/local/sbin/zradio-sync link-status 2>/dev/null; "
@@ -275,6 +402,12 @@ case "$PHASE" in
       sleep "$HEAL_EVERY"
     done;;
   heal-once) heal_once; exit 0;;
+  bluetooth)
+    [ -n "$BLUETOOTH" ] || { say "no Bluetooth adapter is $NAME's (no BLUETOOTH= in $CONF)"; exit 0; }
+    vm_runs || { say "$NAME does not run: its adapter is looked at when it does"; exit 1; }
+    bt_heal wait; rc=$?
+    if [ $rc = 0 ]; then say "the Bluetooth adapter $BLUETOOTH is in $NAME"; else say "the Bluetooth adapter $BLUETOOTH is NOT in $NAME: ${BT_WHY:-the look could not be made}"; fi
+    exit $rc;;
   post-stop)
     systemctl stop "$UNIT.service" 2>/dev/null || true
     [ -n "$POWER_PORTS" ] || exit 0

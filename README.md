@@ -125,6 +125,13 @@ Z-Wave JS UI; the Z-Wave JS app's socket path has not been run with the kit.
 **Replacing a pair you already have:** give the new pair the same floating address and ports, and Home Assistant
 needs no change. It reconnects by itself.
 
+**Bluetooth.** A USB Bluetooth adapter on a node goes to its radio VM too (the installer asks), and the VM serves it
+to Home Assistant as an ESPHome Bluetooth proxy: add the ESPHome integration with the VM's own address, port 6053,
+and the key the run tells you how to read. Each VM serves its own adapter all the time; Bluetooth does not fail over.
+The VM's kernel drives the adapter, so the installer keeps the node's own Bluetooth driver off it (one file in the
+node's `/etc/modprobe.d`): a node that uses a USB Bluetooth adapter itself says `--no-bluetooth`.
+(docs/DESIGN.md, "Bluetooth".)
+
 ## Which sticks
 
 The VM works out by itself which stick is what. Either kind may be missing.

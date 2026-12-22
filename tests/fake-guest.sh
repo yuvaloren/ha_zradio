@@ -2,6 +2,7 @@
 # tests/fake-guest.sh — a fake radio VM for guest/install.sh: every path it writes is under <dir>/root
 # (ZRADIO_INSTALL_ROOT); systemctl, apt-get, dpkg-query, keepalived, podman, networkctl, id and ip are fakes in <dir>/bin
 # (recorded in <dir>/calls); zradio-detect is a fake that writes the radios.conf / radios.json a detection would.
+# For Bluetooth also journalctl, curl, dpkg and modprobe; the kernel's adapters are <dir>/hci (hci0 is there).
 # Used by t-install.sh (the installer alone) and t-e2e.sh (the installer run from the node, through the guest agent).
 vm() { # vm <dir> [radios: both|zwave-only|served|blank] [ser2net active: 0|1]
   local d=$1 radios=${2:-both} s=${3:-0}
@@ -14,8 +15,14 @@ vm() { # vm <dir> [radios: both|zwave-only|served|blank] [ser2net active: 0|1]
   fake "$d/bin" ip 'printf "2: eth0    inet 192.168.1.44/24 scope global eth0\n3: eth1    inet 10.20.30.6/24 scope global eth1\n"'
   # (a stop of the nightly timer: the timer's file as it is at that moment is kept as <dir>/timer-at-stop; <dir>/stop-fail: it fails)
   fake "$d/bin" systemctl "$rec; case \"\$1\" in is-active) u=\${*: -1}; [ \"\$(cat '$d/'\$u 2>/dev/null)\" = 1 ];; disable) case \" \$* \" in *' --now '*) echo 0 > '$d/'\${*: -1};; esac;; stop) [ ! -f '$d/stop-fail' ] || exit 1; [ \"\$2\" != zradio-sync.timer ] || cp '$d/root/etc/systemd/system/zradio-sync.timer' '$d/timer-at-stop';; *) exit 0;; esac"
-  fake "$d/bin" dpkg-query "grep -qx \"\${*: -1}\" '$d/pkgs' && { case \"\$*\" in *Status*) printf 'install ok installed';; *) printf '1.2.3-1';; esac; exit 0; }; exit 1"
+  fake "$d/bin" dpkg-query "grep -qx \"\${*: -1}\" '$d/pkgs' && { case \"\$*\" in *Status*) printf 'install ok installed';; *) cat '$d/ver-'\${*: -1} 2>/dev/null || printf '1.2.3-1';; esac; exit 0; }; exit 1"
+  # Bluetooth (BLUETOOTH=yes): the kernel's log is <dir>/klog, btproxy's own <dir>/btlog; curl gives <dir>/web.deb (curl-fail: nothing); dpkg -i
+  # "installs" btproxy at the version in <dir>/deb-version, with the package's own settings file (dpkg-fail: it fails)
+  fake "$d/bin" journalctl "case \" \$* \" in *' -u '*) cat '$d/btlog' 2>/dev/null;; *) cat '$d/klog' 2>/dev/null;; esac; exit 0"
   fake "$d/bin" modprobe "$rec; [ ! -f '$d/modprobe-fail' ]"
+  fake "$d/bin" curl "$rec; [ ! -f '$d/curl-fail' ] || exit 22; while [ \$# -gt 0 ]; do [ \"\$1\" != -o ] || out=\$2; shift; done; cp '$d/web.deb' \"\$out\""
+  fake "$d/bin" dpkg "$rec; [ ! -f '$d/dpkg-fail' ] || exit 1; grep -qx btproxy '$d/pkgs' || echo btproxy >> '$d/pkgs'; cp '$d/deb-version' '$d/ver-btproxy'; mkdir -p '$d/root/etc/btproxy'; [ -f '$d/root/etc/btproxy/config.json' ] || echo '{}' > '$d/root/etc/btproxy/config.json'"
+  echo "a package of btproxy" > "$d/web.deb"; printf 9.9.9 > "$d/deb-version"; mkdir -p "$d/hci/hci0"
   fake "$d/bin" apt-get "$rec; [ -f '$d/apt-fail' ] && exit 100; echo \"\${*: -1}\" >> '$d/pkgs'; case \"\${*: -1}\" in keepalived|ser2net) echo 1 > '$d/'\${*: -1};; esac; exit 0"
   # systemd-networkd as on the kit's Ubuntu VM [V networkctl 259.9, 2026-12-21: its words, its exit codes, the shape of `cat`]:
   # `networkctl cat @IF` prints the interface's .network file as networkd has it LOADED: "# <path>", the file (<dir>/net-file),

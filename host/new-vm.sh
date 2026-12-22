@@ -169,6 +169,7 @@ for e in ${EXTRA[@]+"${EXTRA[@]}"}; do
   [[ "$e" =~ ^[A-Z][A-Z0-9_]*=[A-Za-z0-9./:_@+-]*$ ]] || die "--conf '$e': KEY=value"
   case "${e%%=*}" in NAME|SELF|PEER|VIP|VRID|PRIORITY) die "--conf ${e%%=*}: that one has its own option";;
     # (the keys of zradio.conf that have no option of their own: guest/lib/zradio-common.sh refuses a conf with any other)
+    BLUETOOTH) die "--conf BLUETOOTH: that one is --bluetooth / --no-bluetooth";;
     IFACE|ZWAVE_PORT|ZIGBEE_PORT|SYNC_AT|SYNC_TZ|ELECTION|ELECTION_WAIT|ZUI_IMAGE|ZIGPY_VERSION) ;;
     *) die "--conf ${e%%=*}: not a key of zradio.conf (zradio.conf.example lists them)";; esac
 done
@@ -177,9 +178,21 @@ if [ -n "$PVMID" ]; then
   [ $DHCP = 1 ] || [ -z "$P_PEER" ] || [ "${SELF%/*}" = "$P_PEER" ] || die "$PNAME says it is $P_SELF and expects its peer at $P_PEER; this VM would be ${SELF%/*} with its peer at $PEER — the two do not fit (--no-pair: a pair of its own)"
 fi
 [ -n "$PRIORITY" ] || { [ "$ROLE" = primary ] && PRIORITY=110 || PRIORITY=100; }
+# A USB Bluetooth adapter of this node goes to the VM too, which serves it to Home Assistant (docs/DESIGN.md,
+# "Bluetooth"). The one question about it, with yes as its answer where nobody is there to ask.
+BTS="" BT_DEV=""            # this node's adapters, and the one the VM gets: "<bus-port> <vid:pid> <product>"
+if [ $NOUSB = 0 ] && [ "$BT" != no ]; then
+  BTS=$(bluetooth_here); BT_DEV=$(printf '%s\n' "$BTS" | head -1)
+  if [ -z "$BT_DEV" ]; then [ "$BT" != yes ] || die "--bluetooth: no USB Bluetooth adapter on $NODE"
+  elif [ -z "$BT" ] && [ $ASK = 1 ]; then
+    echo "   $NODE has a USB Bluetooth adapter: ${BT_DEV#* }. The VM can have it too, and serve it to Home Assistant."
+    ask "Give it to this VM?" y; case "${ANS,,}" in n|no) BT=no; BT_DEV="";; *) BT=yes;; esac
+  fi
+fi
 # every answer as options: what a terminal-less run of the same would be, and what the confirmed run is started with
 ARGS=(--name "$NAME" --initial-role "$ROLE"); [ -z "$SELF" ] || ARGS+=(--self "$SELF"); [ -z "$PEER" ] || ARGS+=(--peer "$PEER")
 ARGS+=(--vip "$VIP" --vrid "$VRID" --priority "$PRIORITY" --bridge "$BRIDGE")
+[ -z "$BT" ] || ARGS+=("--$([ "$BT" = yes ] || echo no-)bluetooth")
 [ -z "$PAIR_BRIDGE" ] || ARGS+=(--pair-bridge "$PAIR_BRIDGE"); [ -z "$GATEWAY" ] || ARGS+=(--gateway "$GATEWAY")
 [ $FIRST = 0 ] || ARGS+=(--first); [ $START = 0 ] || ARGS+=(--start)
 if [ -n "$PVMID" ]; then ARGS+=(--join "$PNAME"); elif [ $PAIR = 0 ]; then ARGS+=(--no-pair); fi
@@ -304,6 +317,16 @@ for m in ${USE[@]+"${USE[@]}"}; do
   if r=$(vm_with_usb running "$did" "$dpath"); then bad "the running VM $r on $NODE has the USB device $did ($m here) passed through already: two VMs on one stick. Stop it first (it is the VM this one replaces?)"
   elif r=$(vm_with_usb idle "$did" "$dpath"); then warn "$r (not running) on $NODE still has the USB device $did in its config: take that usb line off it while $NAME uses the stick — anything that starts it (a backup in stop mode does) would reach for the stick"; fi
 done
+BT_USB=""         # what the VM's usb line for the Bluetooth adapter names (host=…); empty: the VM gets none
+if [ -n "$BT_DEV" ]; then
+  read -r bport bid bname <<< "$BT_DEV"
+  # by what it is, like a stick; by its socket when this node has two of that id
+  if [ "$(printf '%s\n' "$BTS" | awk -v i="$bid" '$2 == i { c++ } END { print c + 0 }')" -gt 1 ]; then BT_USB=$bport; else BT_USB=$bid; fi
+  if r=$(vm_with_usb running "$bid" "$bport"); then bad "the running VM $r on $NODE has the Bluetooth adapter $bid passed through already. Stop it first (it is the VM this one replaces?), or leave the adapter to it: --no-bluetooth"
+  elif [ ${#USE[@]} -ge 5 ]; then bad "the Bluetooth adapter $bid would be the VM's sixth USB device: a VM takes five here (--no-bluetooth)"
+  else ok "Bluetooth: $bname ($bid at $bport). $NAME gets it too (host=$BT_USB) and serves it to Home Assistant. A start never waits for it (--no-bluetooth: it stays with $NODE)"; fi
+  [ "$(printf '%s\n' "$BTS" | grep -c .)" -le 1 ] || warn "$NODE has $(printf '%s\n' "$BTS" | grep -c .) USB Bluetooth adapters: the first one is $NAME's, the others stay with $NODE"
+fi
 
 [ $FAILS -eq 0 ] || { echo "== $FAILS FAIL — nothing was changed =="; exit 1; }
 
@@ -386,7 +409,7 @@ write_files:
 $([ $DHCP = 1 ] || printf '      SELF=%s\n' "${SELF%/*}"; [ -z "$PEER" ] || printf '      PEER=%s\n' "$PEER"; printf '      VIP=%s' "$VIP")
       VRID=$VRID
       PRIORITY=$PRIORITY
-$(for e in ${EXTRA[@]+"${EXTRA[@]}"}; do printf '      %s\n' "$e"; done)
+$([ -z "$BT_USB" ] || printf '      BLUETOOTH=yes\n'; for e in ${EXTRA[@]+"${EXTRA[@]}"}; do printf '      %s\n' "$e"; done)
   - path: /root/zradio-kit.tgz
     permissions: "0600"
     encoding: b64
@@ -404,12 +427,14 @@ if [ $RUN = 1 ]; then
 else would "write $SNIPDIR/$NAME-zradio.yaml: root's keys, qemu-guest-agent, the kit's guest folder, zradio.conf (NAME=$NAME$([ $DHCP = 1 ] && echo ", its own address filled in by the VM" || echo " SELF=${SELF%/*}")${PEER:+ PEER=$PEER} VIP=$VIP VRID=$VRID PRIORITY=$PRIORITY${EXTRA[*]:+ ${EXTRA[*]}})"; fi
 
 hook_setup "$VMID" "$NAME" no || exit 1
+bt_driver_off "$VMID" "$NAME" || exit 1
 
 echo "== 4. the VM $NAME ($VMID) =="
 if [ -n "$PAIR_BRIDGE" ]; then NETS=(--net0 "virtio,bridge=$BRIDGE" --ipconfig0 ip=dhcp --net1 "virtio${PAIR_MAC:+=$PAIR_MAC},bridge=$PAIR_BRIDGE" --ipconfig1 "ip=$SELF")
 elif [ $DHCP = 1 ]; then NETS=(--net0 "virtio${PAIR_MAC:+=$PAIR_MAC},bridge=$BRIDGE" --ipconfig0 ip=dhcp)
 else NETS=(--net0 "virtio${PAIR_MAC:+=$PAIR_MAC},bridge=$BRIDGE" --ipconfig0 "ip=$SELF,gw=$GATEWAY"); fi
 USBS=(); i=0; for m in ${USE[@]+"${USE[@]}"}; do USBS+=("--usb$i" "$m"); i=$((i + 1)); done
+[ -z "$BT_USB" ] || USBS+=("--usb$i" "host=$BT_USB")
 do_ qm create "$VMID" --name "$NAME" --ostype l26 --machine q35 --bios ovmf --cores "$CORES" --memory "$MEMORY" --cpu host --scsihw virtio-scsi-single \
     --agent enabled=1 "${NETS[@]}" --serial0 socket --vga serial0 --onboot 1 --watchdog model=i6300esb,action=reset --efidisk0 "$STORAGE:1,efitype=4m,pre-enrolled-keys=0" \
     --ide2 "$STORAGE:cloudinit" --cicustom "user=$SNIP:snippets/$NAME-zradio.yaml" ${USBS[@]+"${USBS[@]}"} --hookscript "$SNIP:snippets/$HOOK_FILE" \
@@ -508,6 +533,8 @@ if [ $START = 1 ]; then
   gx "$NODE" "$VMID" 90 'systemctl start zradio.target' >/dev/null && done_ "systemctl start zradio.target in $NAME: it is in the pair" || bad "systemctl start zradio.target failed in $NAME"
   gx "$NODE" "$VMID" 30 '/usr/local/sbin/zradio-serve status' | sed 's/^/      | /'
 else warn "$NAME is installed and not started. To start it: qm guest exec $VMID -- systemctl start zradio.target"; fi
+# its Bluetooth, in the pair or not: the adapter in the VM (QEMU loses one that starts over under it), and served
+[ -z "$BT_USB" ] || { bt_look "$VMID" "$NAME" yes; bt_up "$NODE" "$VMID" "$NAME"; }
 [ $FAILS -eq 0 ] || { echo "== $FAILS FAIL =="; exit 1; }
 zp=6639; gp=6638; for e in ${EXTRA[@]+"${EXTRA[@]}"}; do case "$e" in ZWAVE_PORT=*) zp=${e#*=};; ZIGBEE_PORT=*) gp=${e#*=};; esac; done
 echo "== done: $NAME on $NODE =="
@@ -518,5 +545,6 @@ if [ $DHCP = 1 ]; then
   echo "   The pair knows $NAME by $VSELF: a VM whose address changes stops serving until it has that address back."
 fi
 ha_lines "${VIP%/*}" "$zp" "$gp" "$(has_kind "$ZW" && echo 1 || echo 0)" "$(has_kind "$ZB" && echo 1 || echo 0)"
+[ -z "$BT_USB" ] || bt_lines "$VSELF" "$VMID"
 echo "   Who serves, and why: qm guest exec $VMID -- zradio-serve status"
 exit 0

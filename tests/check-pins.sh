@@ -13,6 +13,9 @@
 #   Ubuntu 26.04 (the radio VM's image)          install.sh                          at endoflife.date: end of life, or
 #   Debian 13 (the third vote's image, the       vote/install.sh, tests/Dockerfile     within 60 days -> ERROR
 #   tests' own image)
+#   btproxy (serves a VM's Bluetooth adapter)    guest/lib/zradio-common.sh          at GitHub: the release's .deb is not the
+#                                                (ZR_BTPROXY)                          pinned file, or gone -> ERROR; a newer
+#                                                                                      release -> warning
 #
 # A pin that is behind is a warning, not a failure: a newer Z-Wave JS UI or zigpy writes sticks, and is taken only
 # after a sync with it was seen on a pair. An end of life is a failure: nothing unsupported is shipped.
@@ -34,7 +37,9 @@ ZUI=$(sed -n 's/^ZR_ZUI_IMAGE=\([^ ]*\).*/\1/p' guest/lib/zradio-common.sh)     
 ZUI_NAME=${ZUI%%@*}; ZUI_TAG=${ZUI_NAME##*:}; ZUI_DIGEST=${ZUI#*@}; [ "$ZUI_DIGEST" != "$ZUI" ] || ZUI_DIGEST=""
 ZIGPY=$(sed -n 's/^ *ZIGPY_VERSION=\([0-9][0-9a-z.]*\)$/\1/p' guest/lib/zradio-common.sh | head -n 1)
 [ -n "$ZUI" ] && [ -n "$ZIGPY" ] || { err "could not read the pins from guest/lib/zradio-common.sh (ZR_ZUI_IMAGE, ZIGPY_VERSION)"; exit 1; }
-echo "the pins: $ZUI; zigpy-cli $ZIGPY; Ubuntu 26.04; Debian 13"
+BTP=$(sed -n 's/^ZR_BTPROXY=\([^ ]*\).*/\1/p' guest/lib/zradio-common.sh); BTP_VER=${BTP%%@*}; BTP_SHA=${BTP##*:}
+[[ "$BTP" =~ ^[0-9.]+@sha256:[0-9a-f]{64}$ ]] || { err "could not read btproxy's pin from guest/lib/zradio-common.sh (ZR_BTPROXY)"; exit 1; }
+echo "the pins: $ZUI; zigpy-cli $ZIGPY; btproxy $BTP_VER; Ubuntu 26.04; Debian 13"
 
 # an end-of-life date of endoflife.date, judged: eol <product> <cycle> <what it is in the kit>
 eol() {
@@ -109,6 +114,18 @@ eol ubuntu 26.04 "the radio VM's image"
 grep -q '^BASE=debian:13-slim' vote/install.sh && grep -q '^FROM debian:13$' tests/Dockerfile \
   || err "the kit's two Debian pins no longer both say Debian 13 (vote/install.sh BASE, tests/Dockerfile FROM): this check asks about 13 only"
 eol debian 13 "the third vote's image and the tests' image"
+
+# 5. btproxy: the pinned release's package is still the file the kit pins (a new radio VM with a Bluetooth adapter
+#    installs that file or nothing), and whether a newer release is out
+BTP_URL="https://github.com/yuzi-co/btproxy/releases/download/v$BTP_VER/btproxy-linux-amd64.deb"
+if NOW=$(get "$BTP_URL" | sha256sum | cut -c1-64); then
+  if [ "$NOW" = "$BTP_SHA" ]; then echo "ok: btproxy $BTP_VER's package at GitHub is the file the kit pins"
+  else err "btproxy $BTP_VER's package at GitHub ($BTP_URL) has the sha256 $NOW, and the kit pins $BTP_SHA: the release's file was changed, or the pin is wrong"; fi
+else err "btproxy $BTP_VER's package is not at GitHub any more ($BTP_URL): a new radio VM with a Bluetooth adapter could not install it"; fi
+if LATEST=$(gh_get https://api.github.com/repos/yuzi-co/btproxy/releases/latest | tr -d '\n' | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p') && [ -n "$LATEST" ]; then
+  if [ "$LATEST" = "$BTP_VER" ]; then echo "ok: btproxy $BTP_VER is the newest release"
+  else echo "::warning::btproxy $BTP_VER is pinned and $LATEST is out. To take it: run it on a pair's standby first, then move ZR_BTPROXY (guest/lib/zradio-common.sh: the version and its amd64 .deb's sha256)"; fi
+else echo "::warning::GitHub did not say what the newest btproxy is: not compared"; fi
 
 [ $ERRORS = 0 ] || { echo "== $ERRORS ERROR: a pin is, or is about to be, unsupported =="; exit 1; }
 echo "== the pins are supported =="

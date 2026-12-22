@@ -20,6 +20,8 @@
 #   state-<vmid> (running|stopped): what the VM's own node says, when the cluster's list (vms.json) lags behind it;
 #     node-silent-<node>: that node does not answer for its VMs.
 #   FAKE_NODE=nodeb: the command runs on the other node (its sticks: <dir>/sys-nodeb).
+#   the node's own /etc and /sys/module are <dir>/etc and <dir>/modules (rmmod is a fake; knob: rmmod-fail). The
+#   hookscript sees QEMU in <dir>/qrun (pid files), <dir>/proc (a process's open files) and <dir>/usbdev.
 node() {
   local d=$1 sticks=${2:-both}
   rm -rf "$d"; mkdir -p "$d/bin" "$d/gbin" "$d/sys" "$d/sys-nodeb" "$d/pve/nodes/nodea/qemu-server" "$d/pve/nodes/nodeb/qemu-server" "$d/cache" "$d/store/snippets" "$d/g" "$d/net/vmbr0/bridge" "$d/net/vmbr1/bridge" "$d/net/eth0"; : > "$d/calls"
@@ -54,6 +56,9 @@ node() {
   fake "$d/bin" systemctl "case \"\$1\" in is-active) [ -e '$d/helper-active' ];; is-system-running) echo running;; stop) $rec; rm -f '$d/helper-active';; *) $rec;; esac"
   fake "$d/bin" systemd-run "$rec; [ -f '$d/no-helper' ] || : > '$d/helper-active'"
   fake "$d/bin" logger ':'
+  # the node's own Bluetooth driver: loaded while <dir>/modules/btusb is there; rmmod takes it out (knob: rmmod-fail)
+  fake "$d/bin" rmmod "$rec; [ ! -f '$d/rmmod-fail' ] || exit 1; rm -rf '$d/modules/'\"\$1\""
+  fake "$d/bin" modprobe "$rec"      # (never this machine's own: install.sh has no business with it on a node)
   fake "$d/bin" wget "$rec; out=\${*: -1}; web() { cat '$d/web' 2>/dev/null || echo image-from-the-web; }
     u=; for a; do case \"\$a\" in *://*) u=\$a;; esac; done      # the URL, wherever the options put it
     case \"\$u\" in
@@ -181,8 +186,8 @@ peer_dhcp() { # peer_dhcp <dir> <vmid> <name>: that first VM as one on DHCP — 
   vmconf "$1" "nodeb/$2" "name: $3" "net0: virtio=BC:24:11:00:00:01,bridge=vmbr1" "ipconfig0: ip=dhcp" "tags: zradio"
   : > "$1/calls"
 }
-zvm() { local d=$1; shift; PATH="$d/bin:$PATH" ZRADIO_VM_SYS="$d/sys$([ "${FAKE_NODE:-nodea}" = nodea ] || echo "-$FAKE_NODE")" ZRADIO_VM_NET="$d/net" ZRADIO_VM_PVE="$d/pve" ZRADIO_VM_CACHE="$d/cache" ZRADIO_VM_IMAGE_KEY="$FAKE_KEYHOME/pub.gpg" ZRADIO_VM_WAIT=0 ZRADIO_VM_POLL=0 ZRADIO_VM_KEYS="$d/keys" bash "$TOOL" "$@" > "$d/out" 2>&1 < /dev/null; RC=$?; }   # nobody there to answer
-ask() { local d=$1; shift; PATH="$d/bin:$PATH" ZRADIO_VM_ASK=1 ZRADIO_VM_SYS="$d/sys$([ "${FAKE_NODE:-nodea}" = nodea ] || echo "-$FAKE_NODE")" ZRADIO_VM_NET="$d/net" ZRADIO_VM_PVE="$d/pve" ZRADIO_VM_CACHE="$d/cache" ZRADIO_VM_IMAGE_KEY="$FAKE_KEYHOME/pub.gpg" ZRADIO_VM_WAIT=0 ZRADIO_VM_POLL=0 ZRADIO_VM_KEYS="$d/keys" bash "$TOOL" "$@" > "$d/out" 2>&1; RC=$?; }   # answers on stdin (a here-string, not a pipe: RC must be this shell's)
+zvm() { local d=$1; shift; PATH="$d/bin:$PATH" ZRADIO_VM_SYS="$d/sys$([ "${FAKE_NODE:-nodea}" = nodea ] || echo "-$FAKE_NODE")" ZRADIO_VM_NET="$d/net" ZRADIO_VM_PVE="$d/pve" ZRADIO_VM_CACHE="$d/cache" ZRADIO_VM_IMAGE_KEY="$FAKE_KEYHOME/pub.gpg" ZRADIO_VM_WAIT=0 ZRADIO_VM_POLL=0 ZRADIO_VM_KEYS="$d/keys" ZRADIO_VM_ETC="$d/etc" ZRADIO_VM_MODULES="$d/modules" ZRADIO_HOOK_QEMU="$d/qrun" ZRADIO_HOOK_RUN="$d/hookrun" ZRADIO_HOOK_PROC="$d/proc" ZRADIO_HOOK_USBDEV="$d/usbdev" bash "$TOOL" "$@" > "$d/out" 2>&1 < /dev/null; RC=$?; }   # nobody there to answer
+ask() { local d=$1; shift; PATH="$d/bin:$PATH" ZRADIO_VM_ASK=1 ZRADIO_VM_SYS="$d/sys$([ "${FAKE_NODE:-nodea}" = nodea ] || echo "-$FAKE_NODE")" ZRADIO_VM_NET="$d/net" ZRADIO_VM_PVE="$d/pve" ZRADIO_VM_CACHE="$d/cache" ZRADIO_VM_IMAGE_KEY="$FAKE_KEYHOME/pub.gpg" ZRADIO_VM_WAIT=0 ZRADIO_VM_POLL=0 ZRADIO_VM_KEYS="$d/keys" ZRADIO_VM_ETC="$d/etc" ZRADIO_VM_MODULES="$d/modules" ZRADIO_HOOK_QEMU="$d/qrun" ZRADIO_HOOK_RUN="$d/hookrun" ZRADIO_HOOK_PROC="$d/proc" ZRADIO_HOOK_USBDEV="$d/usbdev" bash "$TOOL" "$@" > "$d/out" 2>&1; RC=$?; }   # answers on stdin (a here-string, not a pipe: RC must be this shell's)
 vmconf() { printf '%s\n' "${@:3}" > "$1/pve/nodes/${2%%/*}/qemu-server/${2##*/}.conf"; }      # vmconf <dir> <node>/<id> <lines…>
 peer_vm() { # peer_vm <dir> <vmid> <name> <initial role> [radios.conf lines…]: the pair's first VM, on nodeb, installed and running (canned)
   local d=$1 id=$2 name=$3 role=$4 R="$1/g/$2/root"; shift 4

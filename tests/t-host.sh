@@ -458,4 +458,52 @@ check "a running VM holds the one stick of its model by its USB port (host=<port
 echo "-- root's keys in the cloud-init file"
 node "$T/k9"; echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKeyFakeKeyFakeKeyFakeKeyFakeKeyFakeKey1234 me: the laptop #2' > "$T/k9/keys"; zvm "$T/k9" "${BASE[@]}" --run
 check "a key whose comment has a colon and a hash in it reaches cloud-init as that one string" bash -c '[ "$2" = 0 ] && python3 -c "import sys, yaml; k = yaml.safe_load(open(sys.argv[1]))[\"users\"][0][\"ssh_authorized_keys\"]; assert k == [\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKeyFakeKeyFakeKeyFakeKeyFakeKeyFakeKey1234 me: the laptop #2\"], k" "$1/store/snippets/zr2-zradio.yaml"' _ "$T/k9" "$RC"
+echo "-- a USB Bluetooth adapter of the node"
+bt() { # bt <dir> <bus-port> <vid> <pid> <product> [iface]: an adapter known by its device class, or (iface) by its first interface's
+  mkdir -p "$1/$2"; echo "$3" > "$1/$2/idVendor"; echo "$4" > "$1/$2/idProduct"; echo "$5" > "$1/$2/product"
+  if [ -z "${6:-}" ]; then echo e0 > "$1/$2/bDeviceClass"; echo 01 > "$1/$2/bDeviceSubClass"; echo 01 > "$1/$2/bDeviceProtocol"
+  else echo ff > "$1/$2/bDeviceClass"; mkdir -p "$1/$2:1.0"; echo e0 > "$1/$2:1.0/bInterfaceClass"; echo 01 > "$1/$2:1.0/bInterfaceSubClass"; echo 01 > "$1/$2:1.0/bInterfaceProtocol"; fi
+}
+node "$T/b1"; bt "$T/b1/sys" 1-3.2.3 0b05 1d70 "ASUS USB-BT600"; zvm "$T/b1" "${BASE[@]}"
+check "found, with nobody to ask: the report says the VM gets it, and that a start never waits for it" bash -c '[ "$2" = 0 ] && grep -q "OK    Bluetooth: ASUS USB-BT600 (0b05:1d70 at 1-3.2.3). zr2 gets it too (host=0b05:1d70)" "$1/out" && grep "WOULD qm create" "$1/out" | grep -q -- "--usb0 host=10c4:ea70 --usb1 host=10c4:ea60 --usb2 host=0b05:1d70 --hookscript"' _ "$T/b1" "$RC"; [ "$FAIL" = 0 ] || grep -i bluetooth "$T/b1/out"
+node "$T/b2"; bt "$T/b2/sys" 1-3.2.3 0b05 1d70 "ASUS USB-BT600"; zvm "$T/b2" "${BASE[@]}" --run
+check "--run: the VM's third usb line, BLUETOOTH=yes in its conf, the adapter in the hookscript's conf (not waited for)" bash -c '[ "$2" = 0 ] && grep "^qm create" "$1/calls" | grep -q -- "--usb2 host=0b05:1d70 --hookscript" && grep -q "^      BLUETOOTH=yes$" "$1/store/snippets/zr2-zradio.yaml" && grep -qx "BLUETOOTH=0b05:1d70" "$1/store/snippets/zradio-hook-109.conf" && python3 -c "import sys, yaml; yaml.safe_load(open(sys.argv[1]))" "$1/store/snippets/zr2-zradio.yaml"' _ "$T/b2" "$RC"; [ "$FAIL" = 0 ] || { tail -5 "$T/b2/out"; ls "$T/b2/store/snippets"; }
+check "…and the run ends with where Home Assistant finds it, and how root reads the key (the key itself is not printed)" bash -c 'grep -q "Bluetooth, in Home Assistant: .*ESPHome: host 10.20.30.6, port 6053" "$1/out" && grep -q "qm guest exec 109 -- cat /etc/btproxy/key" "$1/out"' _ "$T/b2"
+node "$T/b3"; bt "$T/b3/sys" 1-3.2.3 0b05 1d70 "ASUS USB-BT600"; zvm "$T/b3" "${BASE[@]}" --run --no-bluetooth
+check "--no-bluetooth: no usb line for it, no BLUETOOTH in either conf, no word about it" bash -c '[ "$2" = 0 ] && ! grep "^qm create" "$1/calls" | grep -q "0b05:1d70" && ! grep -q BLUETOOTH "$1/store/snippets/zr2-zradio.yaml" && ! grep -qs BLUETOOTH "$1/store/snippets/zradio-hook-109.conf" && ! grep -qi bluetooth "$1/out"' _ "$T/b3" "$RC"
+node "$T/b4"; zvm "$T/b4" "${BASE[@]}" --run
+check "no adapter on the node: nothing about Bluetooth anywhere" bash -c '[ "$2" = 0 ] && ! grep -qi bluetooth "$1/out" && ! grep -q BLUETOOTH "$1/store/snippets/zr2-zradio.yaml"' _ "$T/b4" "$RC"
+node "$T/b5"; zvm "$T/b5" "${BASE[@]}" --bluetooth
+check "--bluetooth and no adapter: refused" bash -c '[ "$2" = 2 ] && grep -q "^die: --bluetooth: no USB Bluetooth adapter on nodea" "$1/out"' _ "$T/b5" "$RC"
+node "$T/b6"; bt "$T/b6/sys" 1-5 8087 0aa7 "" iface; zvm "$T/b6" "${BASE[@]}"
+check "an adapter known by its interface (the device says vendor-specific), without a product string" bash -c '[ "$2" = 0 ] && grep -q "OK    Bluetooth: a Bluetooth adapter (8087:0aa7 at 1-5). zr2 gets it too (host=8087:0aa7)" "$1/out"' _ "$T/b6" "$RC"; [ "$FAIL" = 0 ] || grep -i bluetooth "$T/b6/out"
+node "$T/b7"; bt "$T/b7/sys" 1-3.2.3 0b05 1d70 "ASUS USB-BT600"; bt "$T/b7/sys" 1-5 0b05 1d70 "ASUS USB-BT600"; zvm "$T/b7" "${BASE[@]}"
+check "two of one id: the first, by its socket, and a NOTE that the other stays with the node" bash -c '[ "$2" = 0 ] && grep "WOULD qm create" "$1/out" | grep -q -- "--usb2 host=1-3.2.3 --hookscript" && grep -q "NOTE  nodea has 2 USB Bluetooth adapters: the first one is zr2.s" "$1/out"' _ "$T/b7" "$RC"
+node "$T/b8"; bt "$T/b8/sys" 1-3.2.3 0b05 1d70 "ASUS USB-BT600"; vmconf "$T/b8" nodea/105 "name: old" "usb2: host=0b05:1d70"; echo running > "$T/b8/state-105"; zvm "$T/b8" "${BASE[@]}" --run
+check "a running VM of the node holds the adapter: FAIL, nothing changed" bash -c '[ "$2" = 1 ] && grep -q "FAIL  the running VM .* on nodea has the Bluetooth adapter 0b05:1d70 passed through already" "$1/out" && ! grep -q "^qm create" "$1/calls"' _ "$T/b8" "$RC"; [ "$FAIL" = 0 ] || grep -i -B2 -A2 bluetooth "$T/b8/out"
+node "$T/b9"; bt "$T/b9/sys" 1-3.2.3 0b05 1d70 "ASUS USB-BT600"; zvm "$T/b9" "${BASE[@]}" --conf BLUETOOTH=yes
+check "--conf BLUETOOTH: refused (it has its own option)" bash -c '[ "$2" = 2 ] && grep -q "^die: --conf BLUETOOTH: that one is --bluetooth / --no-bluetooth" "$1/out"' _ "$T/b9" "$RC"
+node "$T/b10"; bt "$T/b10/sys" 1-3.2.3 0b05 1d70 "ASUS USB-BT600"; ask "$T/b10" "${BASE[@]}" <<< $'\nn'
+check "at a terminal it is asked once, yes by default; the same run without questions says --bluetooth" bash -c 'grep -q "nodea has a USB Bluetooth adapter: 0b05:1d70 ASUS USB-BT600" "$1/out" && grep -q "Give it to this VM? \[y\]" "$1/out" && grep "^      ./install.sh" "$1/out" | grep -q -- " --bluetooth "' _ "$T/b10"; [ "$FAIL" = 0 ] || tail -8 "$T/b10/out"
+node "$T/b11"; bt "$T/b11/sys" 1-3.2.3 0b05 1d70 "ASUS USB-BT600"; ask "$T/b11" "${BASE[@]}" <<< $'n\nn'
+check "…answered n: no usb line for it, and the same run without questions says --no-bluetooth" bash -c '! grep "WOULD qm create" "$1/out" | grep -q 0b05 && grep "^      ./install.sh" "$1/out" | grep -q -- " --no-bluetooth "' _ "$T/b11"; [ "$FAIL" = 0 ] || tail -8 "$T/b11/out"
+node "$T/b12"; bt "$T/b12/sys" 1-3.2.3 0b05 1d70 "ASUS USB-BT600"; zvm "$T/b12" "${BASE[@]}" --no-usb --run
+check "a drill (--no-usb) takes no adapter either" bash -c '! grep "^qm create" "$1/calls" | grep -q "usb"' _ "$T/b12"
+echo "-- a new VM with the node's Bluetooth adapter: the node's own driver is kept off before the VM first starts"
+BTF=etc/modprobe.d/zradio-bluetooth.conf
+node "$T/d1"; bt "$T/d1/sys" 1-3.2.3 0b05 1d70 "ASUS USB-BT600"; mkdir -p "$T/d1/modules/btusb"; zvm "$T/d1" "${BASE[@]}"
+check "report: the file and the driver, WOULD; nothing written, nothing taken out" bash -c '[ "$2" = 0 ] && grep -q "WOULD write $1/$3 (blacklist btusb)" "$1/out" && grep -q "WOULD take nodea.s Bluetooth driver out of its kernel now (rmmod btusb" "$1/out" && [ ! -e "$1/$3" ] && ! grep -q "^rmmod" "$1/calls"' _ "$T/d1" "$RC" "$BTF"; [ "$FAIL" = 0 ] || grep -i bluetooth "$T/d1/out"
+# (the new VM is 109; its QEMU is this test's own process, with the adapter open; in the VM btproxy listens. The fake
+# cluster keeps no name in a VM's file, so the hookscript calls it "VM 109")
+node "$T/d2"; bt "$T/d2/sys" 1-3.2.3 0b05 1d70 "ASUS USB-BT600"; mkdir -p "$T/d2/modules/btusb" "$T/d2/qrun" "$T/d2/proc/$$/fd"; echo 1 > "$T/d2/sys/1-3.2.3/busnum"; echo 14 > "$T/d2/sys/1-3.2.3/devnum"
+echo $$ > "$T/d2/qrun/109.pid"; ln -s "$T/d2/usbdev/001/014" "$T/d2/proc/$$/fd/33"; fake "$T/d2/gbin" ss "echo 'LISTEN 0      4096       10.20.30.6:6053      0.0.0.0:*'"
+zvm "$T/d2" "${BASE[@]}" --run
+check "--run: the file is written and the driver taken out before the VM is made (the VM's kernel is the first to load the adapter's firmware)" bash -c '[ "$2" = 0 ] && [ "$(tail -n 1 "$1/$3")" = "blacklist btusb" ] && r=$(grep -n "^rmmod btusb$" "$1/calls" | cut -d: -f1) && c=$(grep -n "^qm create" "$1/calls" | cut -d: -f1) && [ "$r" -lt "$c" ] && [ ! -d "$1/modules/btusb" ]' _ "$T/d2" "$RC" "$BTF"; [ "$FAIL" = 0 ] || grep -i "bluetooth\|FAIL" "$T/d2/out"
+check "…at the end the adapter is looked at through the hookscript, and the VM is asked whether btproxy listens" bash -c 'grep -q "OK    the Bluetooth adapter 0b05:1d70 is in VM 109" "$1/out" && grep -q "OK    Bluetooth is up in zr2: btproxy has the adapter and listens for Home Assistant (port 6053)" "$1/out"' _ "$T/d2"; [ "$FAIL" = 0 ] || grep -i "bluetooth\|FAIL" "$T/d2/out"
+node "$T/d3"; bt "$T/d3/sys" 1-3.2.3 0b05 1d70 "ASUS USB-BT600"; zvm "$T/d3" "${BASE[@]}" --run
+check "the adapter is not in the VM at the end, and btproxy does not listen: two NOTEs, the VM is built all the same (exit 0, no FAIL)" bash -c '[ "$2" = 0 ] && grep -q "NOTE  VM 109 does not run: its adapter is looked at when it does .*The radios are not affected" "$1/out" && grep -q "NOTE  Bluetooth is NOT up in zr2" "$1/out" && ! grep -q "^   FAIL" "$1/out" && grep -q "^== done: zr2 on nodea ==" "$1/out"' _ "$T/d3" "$RC"; [ "$FAIL" = 0 ] || grep -i "bluetooth\|FAIL\|==" "$T/d3/out"
+node "$T/d4"; bt "$T/d4/sys" 1-3.2.3 0b05 1d70 "ASUS USB-BT600"; mkdir -p "$T/d4/modules/btusb"; zvm "$T/d4" "${BASE[@]}" --run --no-bluetooth
+check "--no-bluetooth: the adapter stays with the node, and so does its driver (no file, no rmmod)" bash -c '[ "$2" = 0 ] && [ ! -e "$1/etc/modprobe.d" ] && ! grep -q "^rmmod" "$1/calls" && [ -d "$1/modules/btusb" ]' _ "$T/d4" "$RC"
+node "$T/d5"; mkdir -p "$T/d5/modules/btusb"; zvm "$T/d5" "${BASE[@]}" --run
+check "no adapter on the node: nothing of the node's driver is touched" bash -c '[ "$2" = 0 ] && [ ! -e "$1/etc/modprobe.d" ] && ! grep -q "^rmmod" "$1/calls"' _ "$T/d5" "$RC"
 finish

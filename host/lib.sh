@@ -101,6 +101,22 @@ sys.exit(0 if any(rd(os.path.join(d, x, "idVendor")) + ":" + rd(os.path.join(d, 
                   for x in (os.listdir(d) if os.path.isdir(d) else [])) else 1)
 PY
 }
+bluetooth_here() { # one line per USB Bluetooth adapter of this node: "<bus-port> <vid:pid> <product>". Known by its USB
+  # class, on the device or on its first interface: e0/01/01, a wireless controller that speaks Bluetooth's HCI.
+  python3 - "$SYS" <<'PY'
+import os, sys
+d = sys.argv[1]
+def rd(p):
+    try: return open(p).read().strip()
+    except OSError: return ""
+def usb_class(p, of): return "/".join(rd(os.path.join(p, "b" + of + part)).lower() for part in ("Class", "SubClass", "Protocol"))
+for x in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+    p = os.path.join(d, x)
+    if ":" in x or not rd(os.path.join(p, "idVendor")): continue
+    if "e0/01/01" in (usb_class(p, "Device"), usb_class(os.path.join(d, x + ":1.0"), "Interface")):
+        print(x, "%s:%s" % (rd(os.path.join(p, "idVendor")).lower(), rd(os.path.join(p, "idProduct")).lower()), rd(os.path.join(p, "product")) or "a Bluetooth adapter")
+PY
+}
 show_sticks() { # the sticks of this node that the kit's table names, one per line; 1 when there is none
   local S M port id kinds product m
   S=$(sticks_here); M=$(mappings)
@@ -140,11 +156,13 @@ ports_above() { # ports_above <bus-port>: the hub ports a device hangs off, near
   echo "$out${d%-*}:${d##*-}"
 }
 vm_sticks() { # vm_sticks <vmid>: where the sticks of that VM of this node are on the bus now, one bus-port per line
-  local line v id path
+  local line v id path bt
+  bt=$(sed -n 's/^BLUETOOTH=//p' "${SNIPDIR:-}/zradio-hook-$1.conf" 2>/dev/null | tail -1)      # its Bluetooth adapter is no stick
   while read -r line; do
     case "$line" in
       *mapping=*) v=${line##*mapping=}; v=${v%%,*}; read -r id path <<< "$(mappings | awk -v m="$v" -v n="$NODE" '$1 == m && $2 == n { print $3, $4; exit }')";;
-      *host=*) v=${line##*host=}; v=${v%%,*}; v=${v//0x/}; if [[ "$v" == *:* ]]; then id=${v,,} path=-; else id=- path=$v; fi;;
+      *host=*) v=${line##*host=}; v=${v%%,*}; v=${v//0x/}; [ "${v,,}" != "$bt" ] || continue
+        if [[ "$v" == *:* ]]; then id=${v,,} path=-; else id=- path=$v; fi;;
       *) continue;;
     esac
     [ -n "$id" ] || continue
@@ -217,7 +235,7 @@ helper_setup() { # helper_setup <vmid> <name> <the VM runs: yes|no> <stick power
 }
 hook_setup() { # hook_setup <vmid> <name> <attach: yes|no>: this node's copy of the hookscript, the VM's stick power, and the
   # hook on the VM (no: qm create attaches it). Needs SNIP and SNIPDIR. Counts in HOOK_CHANGES what was not as it should be.
-  local id=$1 name=$2 conf="$SNIPDIR/zradio-hook-$1.conf" have want keep
+  local id=$1 name=$2 conf="$SNIPDIR/zradio-hook-$1.conf" have want keep haveb wantb
   HOOK_CHANGES=0; HOOK_FILE_NEW=0
   if cmp -s "$KIT/host/hook.sh" "$SNIPDIR/$HOOK_FILE" && [ -x "$SNIPDIR/$HOOK_FILE" ]; then ok "the kit's hookscript is on $NODE: $SNIPDIR/$HOOK_FILE"
   else HOOK_CHANGES=$((HOOK_CHANGES + 1)); HOOK_FILE_NEW=1
@@ -226,17 +244,18 @@ hook_setup() { # hook_setup <vmid> <name> <attach: yes|no>: this node's copy of 
         && done_ "the kit's hookscript on $NODE: $SNIPDIR/$HOOK_FILE" || { bad "could not write $SNIPDIR/$HOOK_FILE"; return 1; }
     else would "put the kit's hookscript on $NODE: $SNIPDIR/$HOOK_FILE (before each start it gives $name's sticks a minute to be on the USB)"; fi
   fi
-  have=$(sed -n 's/^POWER_PORTS=//p' "$conf" 2>/dev/null | tail -1)
+  have=$(sed -n 's/^POWER_PORTS=//p' "$conf" 2>/dev/null | tail -1); haveb=$(sed -n 's/^BLUETOOTH=//p' "$conf" 2>/dev/null | tail -1)
   if [ ${#POWER[@]} -gt 0 ]; then want="${POWER[*]}"; elif [ "$NOPOWER" = 1 ]; then want=""; else want=$have; fi
-  if [ "$want" = "$have" ]; then
+  wantb=${BT_USB-$haveb}          # a new VM's Bluetooth adapter (new-vm.sh: BT_USB, empty for none); an update leaves the line as it is
+  if [ "$want" = "$have" ] && [ "$wantb" = "$haveb" ]; then
     ok "stick power: $([ -n "$have" ] && echo "$name's ports are $have ($conf)" || echo "none for $name: its sticks' ports stay as they are (--stick-power HUB:PORT names the ports to switch)")"
   else HOOK_CHANGES=$((HOOK_CHANGES + 1))
     if [ "$RUN" = 1 ]; then
-      keep=$(grep -vE '^(POWER_PORTS=|# )' "$conf" 2>/dev/null)          # WAIT and CYCLE_AFTER, when someone set them
+      keep=$(grep -vE '^(POWER_PORTS=|BLUETOOTH=|# )' "$conf" 2>/dev/null)          # WAIT and CYCLE_AFTER, when someone set them
       { echo "# $name's stick power: written by ha_zradio's install.sh on $NODE, read by $HOOK_FILE (its header has the keys)"
-        [ -z "$want" ] || echo "POWER_PORTS=$want"; [ -z "$keep" ] || printf '%s\n' "$keep"; } > "$conf.tmp" && mv -f "$conf.tmp" "$conf" \
-        && done_ "$conf: $([ -n "$want" ] && echo "POWER_PORTS=$want" || echo "no stick power")" || { bad "could not write $conf"; return 1; }
-    else would "write $conf: $([ -n "$want" ] && echo "POWER_PORTS=$want" || echo "no stick power (was: $have)")"; fi
+        [ -z "$want" ] || echo "POWER_PORTS=$want"; [ -z "$wantb" ] || echo "BLUETOOTH=$wantb"; [ -z "$keep" ] || printf '%s\n' "$keep"; } > "$conf.tmp" && mv -f "$conf.tmp" "$conf" \
+        && done_ "$conf: $([ -n "$want" ] && echo "POWER_PORTS=$want" || echo "no stick power")${wantb:+, BLUETOOTH=$wantb}" || { bad "could not write $conf"; return 1; }
+    else would "write $conf: $([ -n "$want" ] && echo "POWER_PORTS=$want" || echo "no stick power$([ "$want" = "$have" ] || echo " (was: $have)")")${wantb:+, BLUETOOTH=$wantb}"; fi
   fi
   [ "$3" = yes ] || return 0
   have=$(sed -n '/^\[/q; s/^hookscript: *//p' "$PVE/nodes/$NODE/qemu-server/$id.conf" 2>/dev/null | head -1)
@@ -256,6 +275,62 @@ hook_setup() { # hook_setup <vmid> <name> <attach: yes|no>: this node's copy of 
 # What the votes still decide: a node starts its VMs at boot (onboot) only once the cluster has quorum. Proxmox's
 # startall waits for it with no time limit (pve-manager, PVE/API2/Nodes.pm). In a cluster of two nodes and no third
 # vote, a node that boots while the other is down starts no radio VM until someone runs `pvecm expected 1` there.
+BT_DRIVER_FILE='# ha_zradio (install.sh): a radio VM of this node has the node'"'"'s USB Bluetooth adapter, and that VM'"'"'s kernel drives it.
+# This node'"'"'s own kernel must not drive it too: an adapter has one firmware, and Linux'"'"'s Realtek driver tells an adapter
+# that carries firmware it did not load to drop it and start over. Two kernels on one adapter undo each other'"'"'s work
+# until QEMU loses the adapter (the kit'"'"'s docs/DESIGN.md, "Bluetooth"). To undo: remove this file, then modprobe btusb.
+blacklist btusb'
+bt_driver_off() { # bt_driver_off <vmid> <name>: for a VM with a Bluetooth adapter (a new VM's BT_USB, or BLUETOOTH= in its
+  # hookscript conf), this node's own kernel is kept from driving Bluetooth adapters: the file above in the node's
+  # modprobe.d, and the driver taken out now when it is loaded (rmmod btusb: that one module and nothing with it; not
+  # modprobe -r, which also takes out what the module used). A node that uses a USB Bluetooth adapter itself cannot give
+  # one to its radio VM (--no-bluetooth). Needs SNIPDIR. Counts in HOOK_CHANGES what was not as it should be.
+  local f="$ETC/modprobe.d/zradio-bluetooth.conf" bt
+  bt=${BT_USB-$(sed -n 's/^BLUETOOTH=//p' "$SNIPDIR/zradio-hook-$1.conf" 2>/dev/null | tail -1)}
+  [ -n "$bt" ] || return 0
+  if printf '%s\n' "$BT_DRIVER_FILE" | cmp -s - "$f"; then ok "$NODE's own kernel is kept off Bluetooth adapters: $f (the adapter's firmware is loaded by $2's kernel alone)"
+  else HOOK_CHANGES=$((HOOK_CHANGES + 1))
+    if [ "$RUN" = 1 ]; then
+      mkdir -p "$ETC/modprobe.d" && printf '%s\n' "$BT_DRIVER_FILE" > "$f.tmp" && chmod 644 "$f.tmp" && mv -f "$f.tmp" "$f" \
+        && done_ "$f: $NODE's own kernel loads no Bluetooth driver (blacklist btusb). $2's kernel drives the adapter, and it alone loads its firmware" \
+        || { bad "could not write $f"; return 1; }
+    else would "write $f (blacklist btusb): $NODE's own kernel must not drive the adapter that $2's kernel drives. Two kernels on one adapter undo each other's firmware until QEMU loses it"; fi
+  fi
+  if [ -d "$MODS/btusb" ]; then HOOK_CHANGES=$((HOOK_CHANGES + 1))
+    if [ "$RUN" != 1 ]; then would "take $NODE's Bluetooth driver out of its kernel now (rmmod btusb: that module alone)"
+    elif rmmod btusb 2>/dev/null; then done_ "$NODE's Bluetooth driver is out of its kernel (rmmod btusb)"
+    else warn "$NODE's Bluetooth driver is still in its kernel (rmmod btusb failed: something on $NODE uses it). It is not loaded at $NODE's next boot; until then the adapter does not stay in $2"; fi
+  else ok "$NODE's kernel has no Bluetooth driver loaded (btusb)"; fi
+}
+bt_look() { # bt_look <vmid> <name> <the VM runs: yes|no>: on a running VM with a Bluetooth adapter, the hookscript's own
+  # look (host/hook.sh, bluetooth): the adapter is put into the VM when QEMU does not have it. Never a FAIL: Bluetooth is
+  # no part of the pair.
+  local out rc
+  [ "$3" = yes ] && grep -q '^BLUETOOTH=.' "$SNIPDIR/zradio-hook-$1.conf" 2>/dev/null || return 0
+  if [ "$RUN" != 1 ]; then would "look whether QEMU has $2's Bluetooth adapter, and put it into $2 when it has not ($SNIPDIR/$HOOK_FILE $1 bluetooth)"; return 0; fi
+  out=$("$SNIPDIR/$HOOK_FILE" "$1" bluetooth 2>&1); rc=$?
+  out=$(printf '%s\n' "$out" | sed -n 's/^zradio-hook: [^:]*: //p' | tail -1)
+  if [ $rc = 0 ]; then ok "${out:-the Bluetooth adapter is in $2}"
+  else warn "${out:-the Bluetooth adapter is not in $2} ($SNIPDIR/$HOOK_FILE $1 bluetooth looks again; journalctl -t zradio). The radios are not affected"; fi
+}
+bt_up() { # bt_up <node> <vmid> <name>: does the VM serve its adapter to Home Assistant? Asked in the VM, for up to a minute
+  # (btproxy is started again every 5 s until it can open the adapter): btproxy runs and listens. Its listening port is
+  # the one sign: it opens the adapter first, and ends when it cannot. Never a FAIL.
+  local n=0 st="" BT_UP=no
+  [ "$RUN" = 1 ] || return 0
+  while :; do
+    # shellcheck disable=SC2016  # the script runs in the VM
+    st=$(gx "$1" "$2" 20 'a=no; l=no; h=0
+      systemctl is-active --quiet btproxy.service && a=yes
+      o=$(ss -ltnH 2>/dev/null); case "$o" in *":6053 "*) l=yes;; esac
+      for x in /sys/class/bluetooth/hci[0-9]*; do [ ! -e "$x" ] || h=$((h + 1)); done
+      echo "ACTIVE=$a LISTENS=$l ADAPTERS=$h"')
+    case "$st" in *"ACTIVE=yes LISTENS=yes"*) BT_UP=yes; break;; esac
+    n=$((n + 1)); [ $n -lt 12 ] || break; sleep "$WAIT"
+  done
+  if [ $BT_UP = yes ]; then ok "Bluetooth is up in $3: btproxy has the adapter and listens for Home Assistant (port 6053)"
+  else warn "Bluetooth is NOT up in $3 (${st:-no answer from $3}): in $3, journalctl -u btproxy -n 5 says what btproxy misses, and journalctl -k | grep -i bluetooth what the kernel made of the adapter. The radios are not affected"; fi
+}
 votes() { # "<total votes now> <votes needed for quorum>" from pvecm status; nothing when there is no cluster
   pvecm status 2>/dev/null | awk '/^Total votes:/ { t = $3 } /^Quorum:/ { q = $2 } END { if (t != "" && q != "") print t, q }'
 }
@@ -353,5 +428,9 @@ ha_lines() { # ha_lines <floating address> <Z-Wave port> <Zigbee port> <Z-Wave s
   echo "   In Home Assistant:$([ "$4" = 1 ] && echo "  Z-Wave JS → tcp://$1:$2")$([ "$5" = 1 ] && echo "  ZHA → socket://$1:$3")"
   echo "   What to set where, for your Home Assistant: this line in Home Assistant's terminal (Settings > Apps > Terminal & SSH):"
   echo "      $GET_LINE --radios $1$([ "$2" = 6639 ] || echo " --zwave-port $2")$([ "$3" = 6638 ] || echo " --zigbee-port $3")$([ "$4" = 1 ] || echo " --no-zwave")$([ "$5" = 1 ] || echo " --no-zigbee")"
+}
+bt_lines() { # bt_lines <the VM's own address> <vmid>: where Home Assistant finds the VM's Bluetooth, and its key
+  echo "   Bluetooth, in Home Assistant: Settings > Devices & services > Add integration > ESPHome: host $1, port 6053."
+  echo "   It asks for the encryption key. The VM made one, and shows it to root: qm guest exec $2 -- cat /etc/btproxy/key"
 }
 kv() { printf '%s\n' "$2" | sed -n "s/^$1=//p" | tail -1 | tr -dc 'A-Za-z0-9./@:_+-'; }     # kv <KEY> <text of KEY=value lines>

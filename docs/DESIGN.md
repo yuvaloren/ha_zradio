@@ -282,6 +282,7 @@ finds another sync running refuses before it stops anything.
 | `/etc/zradio/zradio.conf` | the pair as this VM sees it: the one file to edit ([zradio.conf.example](../zradio.conf.example)) |
 | `/etc/zradio/radios.conf`, `radios.json` | what `zradio-detect` found |
 | `/etc/zradio/sync.key` | this VM's sync key (0600) |
+| `/etc/btproxy/key`, `config.json` | with a Bluetooth adapter: btproxy's key (0600) and settings ("Bluetooth") |
 | `/var/lib/zradio` | what must survive a reboot: the version, the sync records, the marks of a write in progress |
 | `/run/zradio` | this boot's state: the turn, the gate's marks, the locks |
 | `/opt/zradio/kit`, `kit.previous` | the kit the VM was installed from, and the one before |
@@ -318,6 +319,7 @@ minute on both VMs, is the line for monitoring: who serves, which copy each hold
    addresses, the address).
 1. The node's sticks are found, and each gets a line in the VM's config that names it by what it is
    (`usb0: host=<vendor>:<product>`), or by its socket (`host=<bus>-<port>`) where two sticks have the same id.
+   A USB Bluetooth adapter gets a line too ("Bluetooth", below).
 2. Ubuntu 26.04's cloud image is downloaded and checked against the `SHA256SUMS` beside it. That list is believed
    only with Ubuntu's signature on it (`SHA256SUMS.gpg`), made with the key the kit carries
    (`host/ubuntu-cloudimage-key.gpg`) and checked with what the node's apt verifies with: `gpgv`, or `sqv` on
@@ -342,7 +344,9 @@ The second node finds the first VM by its `zradio` tag and reads its conf throug
 address, the router id, the ports, the sync's time, the election's mode, the pinned versions. An option of the
 second run that says otherwise is refused.
 
-The install reaches: GitHub (the kit, Home Assistant's USB lists), cloud-images.ubuntu.com (the image), Ubuntu's mirrors (packages), docker.io (the Z-Wave JS UI image) and PyPI (zigpy-cli).
+The install reaches: GitHub (the kit, Home Assistant's USB lists, btproxy's package for a VM with a Bluetooth
+adapter), cloud-images.ubuntu.com (the image), Ubuntu's mirrors (packages), docker.io (the Z-Wave JS UI image) and
+PyPI (zigpy-cli).
 
 **The VM's Linux is Ubuntu 26.04**, with nothing of Ubuntu Pro in the kit: a subscription is the owner's to attach.
 Its updates are Ubuntu's defaults (security updates by themselves, no reboot by themselves). Ubuntu's `needrestart`
@@ -394,6 +398,7 @@ not an answer: it belongs on the command line.
 | `--join NAME`, `--no-pair` | the first VM to pair with (found by its tag); or none |
 | `--start`, `--run` | start the VM in the pair; do it (report only without) |
 | `--vrid`, `--priority`, `--pair-mac` | keepalived's router id (50) and priority (110 for the primary, 100 for the standby); a fixed MAC |
+| `--bluetooth`, `--no-bluetooth` | give the VM this node's USB Bluetooth adapter, or do not ("Bluetooth"). Asked when there is one; without a terminal it is given |
 | `--usb-mapping ID` (repeatable) | use USB mappings you already have (five devices at most). Proxmox refuses a start of the VM while a mapped stick is absent |
 | `--vmid`, `--storage`, `--snippets` | the VM's id (the next free one), its disk's storage (the first of `local-zfs`, `local-lvm`, `local`), the snippets storage (`local`) |
 | `--memory`, `--cores`, `--disk` | 2048 (MB), 2, `8G` |
@@ -411,6 +416,62 @@ then the `zradio-sync trust` line each prints, run on the other, then `systemctl
 conf without `SELF` takes the machine's own address; one without `PEER` is a VM with no peer yet (`guest/install.sh
 --peer A.B.C.D --run` adds it). A newer kit is put in place the same way: `bash guest/install.sh --run` from it, on
 each machine.
+
+## Bluetooth
+
+A USB Bluetooth adapter on a node can go to that node's radio VM, which serves it to Home Assistant as an ESPHome
+Bluetooth proxy ([btproxy](https://github.com/yuzi-co/btproxy)). It is for a server that stands where Bluetooth
+devices are in reach, a lock by the door for one.
+
+- **No part of the pair.** Bluetooth does not fail over and is not synced: each VM serves its own adapter all the
+  time, whichever of them serves the sticks. Home Assistant sees two proxies and uses whichever hears a device.
+- **The node** finds the adapter by its USB class (`e0/01/01`), asks once (`--no-bluetooth` says no), and gives the
+  VM a `usbN: host=…` line for it, like a stick's. The hookscript knows it is none (`BLUETOOTH=` in the VM's
+  hookscript conf): a start never waits for it, and another VM that holds it refuses no start. It writes
+  `BLUETOOTH=yes` into the VM's `zradio.conf`.
+- **One kernel drives the adapter: the VM's.** An adapter has one firmware, and Linux's Realtek driver (`btrtl`)
+  tells an adapter that carries firmware it did not load itself to drop it and start over: the adapter leaves the
+  USB bus and is a new device a second later. With the node's own driver on it too, the node loads the firmware,
+  the VM's kernel makes the adapter drop it, the node loads it again, and so on until QEMU loses the adapter
+  [reference pair, 2026-12-20: btproxy never got it]. So on a node whose radio VM has the adapter, the installer
+  keeps the node's own Bluetooth driver off: `/etc/modprobe.d/zradio-bluetooth.conf` (`blacklist btusb`), and
+  `rmmod btusb` when it is loaded. It is the kit's one file in a node's `/etc`. A node that uses a USB Bluetooth
+  adapter itself cannot give one to its radio VM (`--no-bluetooth`). To undo: remove the file, `modprobe btusb`.
+- **The adapter is kept in the VM** by the hookscript's helper (`host/hook.sh`). QEMU takes a USB device named by
+  its id when it appears, looking every 2 s, and often does not take one that left and came straight back: which a
+  Realtek adapter does once at every start of a VM's kernel that finds its own earlier firmware in it (a reboot
+  of the VM, or a stop and start: a hub's port that is switched off need not cut the adapter's power). Every 5
+  minutes the helper looks: the adapter is on the node's bus and the VM's QEMU does not have its device file open
+  (`/proc/<pid>/fd`). Then it takes QEMU's device out and puts it in again through QEMU's monitor (`device_del`,
+  `device_add`, with the words QEMU was started with), at most 3 times a look, and never while the node's own
+  driver has the adapter. `zradio-hook.sh <vmid> bluetooth` is that look alone, with its answer; the journal has
+  `result=bt-in`, `bt-out`, `bt-absent`, `bt-node`, `bt-fail` (`journalctl -t zradio`). After a reboot of the VM,
+  Bluetooth can so be away for up to 5 minutes.
+- **The VM** installs the adapter's firmware (Ubuntu's cloud image has none): the package of the folder the kernel's
+  log names when it misses a file, and Realtek's as soon as the Realtek driver has said who the adapter is (an
+  adapter that arrives with firmware in it asks for no file). Then btproxy at the release the kit pins: its `.deb`
+  from GitHub's release page, installed only when its sha256 is the pinned one (`ZR_BTPROXY`,
+  `guest/lib/zradio-common.sh`). btproxy never updates itself; a kit update moves the pin.
+- **Is it up?** btproxy opens the adapter first and ends when it cannot; systemd starts it again every 5 s. So
+  "started" says nothing, and neither does an adapter in `/sys/class/bluetooth` (one the kernel could not set up
+  is there for 10 s). The installers go by btproxy's listening port, and say `Bluetooth is up` or what is missing:
+  a NOTE, never a FAIL, because the radios do not wait for Bluetooth.
+- **The key.** Home Assistant's connection is encrypted with a key (ESPHome's API encryption). The VM makes it
+  before btproxy first listens (`/etc/btproxy/key`, 0600) and it leaves the VM only when a person reads it:
+  `qm guest exec <id> -- cat /etc/btproxy/key`, pasted into Home Assistant when the ESPHome device is added
+  (host: the VM's own address, port 6053). The installers print that line, never the key. btproxy itself reads
+  the key from its settings file (`/etc/btproxy/config.json`, 0600), which the installer renders from the key file:
+  its settings file takes no key file. A setting btproxy refuses it only logs and skips, and would run on without
+  it, so the installer reads btproxy's log after the start and stops btproxy when it says so.
+- **Where it listens:** on the VM's pair address (`SELF`) alone, port 6053. With `--pair-bridge` that is the link
+  Home Assistant reaches the pair on and nothing else is on. Without it, it is the LAN, and the key is what keeps
+  others out.
+- **A VM built before** has no Bluetooth: an update leaves a VM's USB lines as they are. Build the VM again.
+  An update of a VM that has the adapter puts all of the above right: the node's file, the look, the firmware.
+- To take it out of a VM: `apt-get remove btproxy`, `BLUETOOTH=no` in its `zradio.conf`, and the `usbN` line off
+  the VM (`qm set <id> --delete usbN`).
+
+Run with: an ASUS USB-BT600 (Realtek RTL8761CU) and a Yale lock, on one VM of the reference pair.
 
 ## Two nodes or three
 
@@ -481,7 +542,8 @@ from the VM itself (`zradio-sync keys`) through Proxmox — the cluster's own ch
 its address is this VM's `PEER`; it must name this VM as its peer. Then the link is asked again
 (`event=hook result=repinned`, or `repin-refused` once, with the reason, until the link works). A link that fails
 otherwise (the peer down, the network) is left to the sync's own lines. `REPIN=0` in the VM's
-`zradio-hook-<vmid>.conf` turns this off.
+`zradio-hook-<vmid>.conf` turns this off. For a VM with a Bluetooth adapter the helper also keeps the adapter in
+the VM ("Bluetooth"): that look asks the VM nothing.
 
 The kit does not look for the port. Whether a hub cuts a port's power or only disconnects it cannot be read from
 the node (many hubs say they switch and do not), so the ports are named: `./install.sh --sticks` lists the hub
@@ -644,7 +706,8 @@ The tests are for development. A release's archive, which is what `get.sh` puts 
 
 `bash tests/check-pins.sh` (docker, the network) is not a test of the kit but of what it pins where Dependabot cannot
 see it: the Z-Wave JS UI image (the Node.js inside it), zigpy-cli, Ubuntu 26.04 and Debian 13, against their makers'
-dates, and the image's pinned digest against what the registry answers for its tag. An end of life, or one within
+end-of-life dates, the image's pinned digest against what the registry answers for its tag, and btproxy's pinned
+package against the file GitHub gives for that release. An end of life, or one within
 60 days, fails; a newer release is a warning, because a version that writes sticks is taken only after a sync with
 it was seen on a pair. It runs weekly in CI and whenever a pin changes.
 
