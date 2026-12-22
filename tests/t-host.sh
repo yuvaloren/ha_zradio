@@ -48,6 +48,7 @@ assert d["users"][0]["name"] == "root" and d["users"][0]["ssh_authorized_keys"] 
 check "…the VM's zradio.conf: exactly the six values, checked by the kit's own loader" bash -c '
   python3 -c "import sys, yaml; d = yaml.safe_load(open(sys.argv[1])); print([f for f in d[\"write_files\"] if f[\"path\"] == \"/root/zradio.conf\"][0][\"content\"], end=\"\")" "$1" > "$2/zradio.conf"
   [ "$(grep -v "^#" "$2/zradio.conf" | tr "\n" " ")" = "NAME=zr2 SELF=10.20.30.6 PEER=10.20.30.5 VIP=10.20.30.50/24 VRID=50 PRIORITY=100 " ] &&
+  grep -qx "# every key, explained: /etc/zradio/zradio.conf.example" "$2/zradio.conf" &&
   ZRADIO_CONF="$2/zradio.conf" bash -c ". \"$3/guest/lib/zradio-common.sh\"; zr_load_conf"' _ "$Y" "$T/c" "$KIT"
 check "…the kit inside it unpacks to the same files as guest/ here (and the example conf), plus gen/ with the table of known sticks the node built and the kit's version stamp — nothing else" bash -c '
   python3 -c "import sys, yaml, base64; d = yaml.safe_load(open(sys.argv[1])); f = [f for f in d[\"write_files\"] if f[\"path\"] == \"/root/zradio-kit.tgz\"][0]; assert f[\"encoding\"] == \"b64\"; sys.stdout.buffer.write(base64.b64decode(f[\"content\"]))" "$1" > "$2/kit.tgz"

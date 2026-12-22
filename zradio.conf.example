@@ -54,6 +54,11 @@ SYNC_TZ=
 ELECTION=observe
 ELECTION_WAIT=60
 
+# Optional, and each VM's own. yes: this VM has a USB Bluetooth adapter (the node's install.sh passes one through and
+# writes this line), and serves it to Home Assistant with btproxy, an ESPHome Bluetooth proxy: port 6053 on SELF, with
+# a key the installer makes (/etc/btproxy/key). In the pair or not: Bluetooth does not fail over, each VM serves its own.
+#BLUETOOTH=yes
+
 # Optional. The Z-Wave JS UI container image that writes a copied Z-Wave network onto the standby's stick. A pinned
 # release: its tag, and after the @ the digest that the registry answers for it, so that the installer pulls exactly
 # the image the kit was tried with (a tag alone is taken too). Both VMs the same.

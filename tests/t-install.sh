@@ -14,6 +14,7 @@ vm "$T/r"; inst "$T/r" --conf "$T/r/my.conf"
 check "exit 0, REPORT ONLY" bash -c '[ "$2" = 0 ] && grep -q "REPORT ONLY — nothing was changed" "$1/out"' _ "$T/r" "$RC"
 check "the conf is read back in one line" has "$T/r/out" "radio2, 10.20.30.6 ↔ 10.20.30.5, the floating address 10.20.30.50/24 (VRID 50, priority 100), ports 6639 (Z-Wave) / 6638 (Zigbee)"
 check "WOULD: the packages, the detection, the units" bash -c 'for w in "apt-get install -y keepalived" "apt-get install -y ser2net" "WOULD zradio-detect --write" "WOULD install /usr/local/sbin/zradio-serve (755)" "WOULD systemctl daemon-reload"; do grep -qF "$w" "$1/out" || exit 1; done' _ "$T/r"
+check "WOULD: the example conf beside the conf" has "$T/r/out" "WOULD install /etc/zradio/zradio.conf.example (644)"
 check "nothing written under the root, no apt-get, no enable" bash -c '[ ! -e "$1/root/usr" ] && [ ! -e "$1/root/etc/zradio" ] && ! grep -qE "^(apt-get|podman pull|systemctl (enable|daemon-reload))" "$1/calls"' _ "$T/r"
 
 echo "-- --run on a new VM whose sticks hold the networks"
@@ -21,6 +22,7 @@ vm "$T/w"; inst "$T/w" --conf "$T/w/my.conf" --run
 check "exit 0" eq "$RC" 0
 check "the nine tools 0755 and the library" bash -c 'for f in zradio-serve zradio-notify zradio-sync zradio-switch zradio-change-watch zradio-render zradio-detect zradio-apply zradio-gate; do [ "$(stat -c %a "$1/root/usr/local/sbin/$f")" = 755 ] || exit 1; done; for f in zradio-common.sh zradio-probe.py zui-restore.py usb-ids.json keepalived.conf.tmpl; do [ -f "$1/root/usr/local/lib/zradio/$f" ] || exit 1; done' _ "$T/w"
 check "the conf is in place, byte for byte" cmp -s "$T/w/my.conf" "$(R "$T/w" /etc/zradio/zradio.conf)"
+check "…and beside it the file that explains its keys: the kit's zradio.conf.example, 0644" bash -c 'e="$1/root/etc/zradio/zradio.conf.example"; cmp -s "$2/zradio.conf.example" "$e" && [ "$(stat -c %a "$e")" = 644 ] && grep -q "DONE  /etc/zradio/zradio.conf.example installed (644)" "$1/out"' _ "$T/w" "$KIT"
 check "keepalived and ser2net installed; both stopped again and not enabled by their packages" bash -c 'grep -q "^apt-get install -y -q keepalived" "$1/calls" && grep -q "^apt-get install -y -q ser2net" "$1/calls" && grep -q "^systemctl disable --now ser2net" "$1/calls" && grep -q "^systemctl disable --now keepalived" "$1/calls" && [ "$(cat "$1/ser2net")" = 0 ]' _ "$T/w"
 check "detection ran once, with --write" eq "$(grep -c '^zradio-detect --write$' "$T/w/calls")" 1
 check "a synced Z-Wave stick: podman installed, the pinned image pulled" bash -c 'grep -q "^apt-get install -y -q podman" "$1/calls" && grep -q "^podman pull -q docker.io/zwavejs/zwave-js-ui:11.27.0@sha256:[0-9a-f]\{64\}$" "$1/calls"' _ "$T/w"
@@ -183,6 +185,16 @@ check "a run installs the kit's version stamp: VERSION and CONTENT, the same as 
 vm "$T/k1"; kitcopy "$T/k1"; mkdir -p "$T/k1/kit/gen"; cp "$KIT/gen/usb-ids.json" "$T/k1/kit/gen/"; printf 'VERSION=v9.9.9\nCONTENT=abcdefabcdefabcd\n' > "$T/k1/kit/gen/kit-version"
 TOOL="$T/k1/kit/guest/install.sh" inst "$T/k1" --conf "$T/k1/my.conf" --from-node --run
 check "run by the node: the node's stamp is the one installed (its VERSION names the download)" bash -c '[ "$2" = 0 ] && grep -q "^VERSION=v9.9.9$" "$1/root/usr/local/lib/zradio/kit-version"' _ "$T/k1" "$RC"
+# the example conf is the kit's: a kit with another one replaces it at the next run, leaves the VM's own conf alone, and has another CONTENT
+vm "$T/k3"; kitcopy "$T/k3"; TOOL="$T/k3/kit/guest/install.sh" inst "$T/k3" --conf "$T/k3/my.conf" --run; S1=$(sed -n "s/^CONTENT=//p" "$T/k3/kit/gen/kit-version")
+TOOL="$T/k3/kit/guest/install.sh" inst "$T/k3" --run
+check "the same kit again: the example is current, nothing rewritten" bash -c '[ "$2" = 0 ] && grep -q "OK    /etc/zradio/zradio.conf.example is current" "$1/out"' _ "$T/k3" "$RC"
+echo "# NEW_KEY=1   a key a later kit explains" >> "$T/k3/kit/zradio.conf.example"; rm -f "$T/k3/kit/gen/kit-version"
+TOOL="$T/k3/kit/guest/install.sh" inst "$T/k3" --run
+check "a kit whose example changed: the VM's copy is replaced, its own conf is not touched" bash -c '[ "$2" = 0 ] && cmp -s "$1/kit/zradio.conf.example" "$1/root/etc/zradio/zradio.conf.example" && grep -q "DONE  /etc/zradio/zradio.conf.example installed (644)" "$1/out" && ! grep -q "/etc/zradio/zradio.conf installed" "$1/out" && cmp -s "$1/my.conf" "$1/root/etc/zradio/zradio.conf"' _ "$T/k3" "$RC"
+check "…and that kit's CONTENT is another one: a VM with the old example is not up to date" bash -c 'n=$(sed -n "s/^CONTENT=//p" "$1/kit/gen/kit-version"); [ -n "$2" ] && [ -n "$n" ] && [ "$n" != "$2" ]' _ "$T/k3" "$S1"
+vm "$T/k4"; kitcopy "$T/k4"; rm -f "$T/k4/kit/zradio.conf.example"; TOOL="$T/k4/kit/guest/install.sh" inst "$T/k4" --conf "$T/k4/my.conf" --run
+check "a kit folder without the example (a copy of guest/ alone): said, and the install goes on" bash -c '[ "$2" = 0 ] && grep -q "WARN  this kit has no zradio.conf.example beside its guest folder" "$1/out" && [ ! -e "$1/root/etc/zradio/zradio.conf.example" ] && [ -s "$1/root/usr/local/lib/zradio/kit-version" ]' _ "$T/k4" "$RC"
 vm "$T/k2"; : > "$T/k2/apt-fail"; inst "$T/k2" --conf "$T/k2/my.conf" --run
 check "a run that fails does not claim the new kit: no stamp installed" bash -c '[ "$2" != 0 ] && [ ! -e "$1/root/usr/local/lib/zradio/kit-version" ]' _ "$T/k2" "$RC"
 

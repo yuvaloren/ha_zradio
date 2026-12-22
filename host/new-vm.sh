@@ -417,6 +417,7 @@ write_files:
     permissions: "0600"
     content: |
       # written by install.sh on $NODE; the installed copy is /etc/zradio/zradio.conf
+      # every key, explained: /etc/zradio/zradio.conf.example
       NAME=$NAME
 $([ $DHCP = 1 ] || printf '      SELF=%s\n' "${SELF%/*}"; [ -z "$PEER" ] || printf '      PEER=%s\n' "$PEER"; printf '      VIP=%s' "$VIP")
       VRID=$VRID

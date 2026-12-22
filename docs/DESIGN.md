@@ -285,7 +285,8 @@ finds another sync running refuses before it stops anything.
 
 | Where | What |
 |---|---|
-| `/etc/zradio/zradio.conf` | the pair as this VM sees it: the one file to edit ([zradio.conf.example](../zradio.conf.example)) |
+| `/etc/zradio/zradio.conf` | the pair as this VM sees it: the one file to edit |
+| `/etc/zradio/zradio.conf.example` | every key of that file, explained: this kit's [zradio.conf.example](../zradio.conf.example), put there by the installer and replaced at an update |
 | `/etc/zradio/radios.conf`, `radios.json` | what `zradio-detect` found |
 | `/etc/zradio/sync.key` | this VM's sync key (0600) |
 | `/etc/btproxy/key`, `config.json` | with a Bluetooth adapter: btproxy's key (0600) and settings ("Bluetooth") |

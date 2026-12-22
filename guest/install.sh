@@ -29,7 +29,8 @@
 #
 # What --run does, in order:
 #   1. the kit's files: /usr/local/sbin/zradio-* (0755 root: keepalived's enable_script_security wants root-owned
-#      scripts nobody else can write), /usr/local/lib/zradio/, /etc/zradio/zradio.conf (from --conf)
+#      scripts nobody else can write), /usr/local/lib/zradio/, /etc/zradio/zradio.conf (from --conf) and, beside
+#      it, zradio.conf.example: every key of that file, explained
 #   2. packages: keepalived, ser2net. A package that starts its service at install is stopped again and
 #      ser2net is disabled at boot — only zradio-serve.service ever starts it.
 #   3. the radios: zradio-detect --write (which sticks, which family, what the kit does with each; the names
@@ -221,6 +222,9 @@ for f in $LIBF; do put "$HERE/lib/$f" "/usr/local/lib/zradio/$f" 644; done
 for f in $SBIN; do put "$HERE/sbin/$f" "/usr/local/sbin/$f" 755; done
 put "$IDS" /usr/local/lib/zradio/usb-ids.json 644
 [ -z "$CONF_SRC" ] || put "$CONF_SRC" /etc/zradio/zradio.conf 644
+# the file that explains every key, beside the file it explains: this kit's, so an update keeps the two in step
+if [ -f "$HERE/../zradio.conf.example" ]; then put "$HERE/../zradio.conf.example" /etc/zradio/zradio.conf.example 644
+else warn "this kit has no zradio.conf.example beside its guest folder: /etc/zradio/zradio.conf.example is not installed"; fi
 if [ -f "$R/etc/zradio/zui/settings.json" ]; then ok "/etc/zradio/zui/settings.json exists (Z-Wave JS UI's own store: left as it is)"
 elif [ $RUN = 1 ]; then mkdir -p "$R/etc/zradio/zui" && install -m 644 "$HERE/lib/zui-settings.json" "$R/etc/zradio/zui/settings.json" && done_ "/etc/zradio/zui/settings.json (the store of the container that writes a copied Z-Wave network)"
 else would "install /etc/zradio/zui/settings.json"; fi
