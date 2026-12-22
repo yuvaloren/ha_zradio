@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # install.sh — one radio VM of a zradio pair on THIS Proxmox VE node. Run it as root on each of the two nodes:
 #     ./install.sh
-# It asks what it needs, shows what it would do, and does it after a yes: the VM (Debian 13), this node's Z-Wave
+# It asks what it needs, shows what it would do, and does it after a yes: the VM (Ubuntu 26.04), this node's Z-Wave
 # and/or Zigbee sticks passed through, the kit installed inside (through the guest agent), a watchdog that resets a
 # hung VM, a hookscript for its start and its sticks' power. It starts with or without its sticks. No Proxmox HA: the two VMs decide who
 # serves. The VM takes its own address from DHCP; the one address asked for is the floating one Home Assistant
@@ -34,7 +34,8 @@
 set -uo pipefail
 # Env for the tests (tests/fake-node.sh; nothing a user sets). Where this node's things are: ZRADIO_VM_KIT (the kit's
 # folder), ZRADIO_VM_SYS (/sys/bus/usb/devices), ZRADIO_VM_NET (/sys/class/net), ZRADIO_VM_PVE (/etc/pve),
-# ZRADIO_VM_CACHE (the image cache), ZRADIO_VM_KEYS (root's authorized_keys). ZRADIO_VM_ASK=1: ask as on a terminal.
+# ZRADIO_VM_CACHE (the image cache), ZRADIO_VM_KEYS (root's authorized_keys), ZRADIO_VM_IMAGE_KEY (the key the image's
+# checksum list must be signed with). ZRADIO_VM_ASK=1: ask as on a terminal.
 # ZRADIO_VM_WAIT, ZRADIO_VM_POLL: the seconds between two looks at a VM, and at a command in it or at the votes.
 # For --third-vote (host/qdevice.sh): ZRADIO_VM_SSH_DIR (root's .ssh), ZRADIO_VM_QDEV_DB (a node's certificates for
 # the vote), ZRADIO_VM_QNETD_PORT (the vote's TCP port).
@@ -45,7 +46,8 @@ NETSYS=${ZRADIO_VM_NET:-/sys/class/net}
 PVE=${ZRADIO_VM_PVE:-/etc/pve}
 CACHE=${ZRADIO_VM_CACHE:-/var/lib/vz/template/cache}
 WAIT=${ZRADIO_VM_WAIT:-5}
-IMAGE_NAME=debian-13-generic-amd64.qcow2
+IMAGE_NAME=resolute-server-cloudimg-amd64.img
+IMAGE_KEY=${ZRADIO_VM_IMAGE_KEY:-$KIT/host/ubuntu-cloudimage-key.gpg}
 RUN=0
 NODE=$(hostname -s)
 # Not a Proxmox node. Home Assistant (its terminal app, or its settings are here, or --radios names a pair): what to
@@ -70,7 +72,7 @@ fi
 # ----------------------------------------------------------------------------------------------------- the answers
 NAME="" ROLE="" SELF="" PEER="" VIP="" VRID="" PRIORITY="" BRIDGE="" PAIR_BRIDGE="" GATEWAY="" PAIR_MAC="" VMID="" STORAGE="" SNIP=local
 MEMORY=2048 CORES=2 DISK=8G NOPOWER=0 KEYS=${ZRADIO_VM_KEYS:-/root/.ssh/authorized_keys} FIRST=0 START=0 NORADIOS=0 NOUSB=0
-IMAGE_DIR=https://cloud.debian.org/images/cloud/trixie/latest
+IMAGE_DIR=https://cloud-images.ubuntu.com/resolute/current
 USBMAPS=() POWER=() EXTRA=() STICKS=0 JOIN="" PAIR=1 PASS=() UPDATE="" THIRD=0 VOTE="" VOTE_PORT=22 VOTE_HOSTKEY=""
 # --answers FILE: the options as lines, KEY=value (INITIAL_ROLE=primary, SELF=…, USB_MAPPING=… once per mapping) and
 # yes/no for the ones without a value (FIRST=yes, START=yes, NO_PAIR=yes …). An option on the command line wins.

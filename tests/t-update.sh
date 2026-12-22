@@ -166,4 +166,18 @@ pair "$T/v3"; : > "$T/v3/no-helper"; zvm "$T/v3" --stick-power 1-3:2 --stick-pow
 check "the helper does not start: a NOTE that says what is missing until the VM's next start; the update is not failed over it" bash -c '[ "$2" = 0 ] && grep -q "NOTE  attic1.s helper did not start on nodea" "$1/out"' _ "$T/v3" "$RC"
 pair "$T/v4"; stopped "$T/v4"; zvm "$T/v4" --stick-power 1-3:2 --stick-power 2-4:2 --run
 check "a stopped VM: no helper now (its start brings it)" bash -c '! grep -q "^systemd-run" "$1/calls"' _ "$T/v4"
+echo "-- a VM on another base than the kit's (a Debian VM of a kit before 2026-12) is not updated"
+pair "$T/ob1"; mkdir -p "$T/ob1/g/110/root/etc"; printf '%s\n' 'PRETTY_NAME="Debian GNU/Linux 13 (trixie)"' 'NAME="Debian GNU/Linux"' 'VERSION_ID="13"' 'ID=debian' > "$T/ob1/g/110/root/etc/os-release"
+mkdir -p "$T/ob1/g/109/root/etc"; printf '%s\n' 'PRETTY_NAME="Ubuntu 26.04.1 LTS"' 'ID=ubuntu' 'ID_LIKE=debian' > "$T/ob1/g/109/root/etc/os-release"; : > "$T/ob1/calls"
+zvm "$T/ob1"
+check "report: the Debian VM is named, with what it keeps, and nothing would be sent into it; the Ubuntu VM would be updated" bash -c '[ "$2" = 0 ] && grep -q "NOTE  attic2 on nodeb is a debian VM (v0.0.9): this kit.s installer is for Ubuntu and is not run in it. attic2 keeps its kit and stays in the pair (it serves the radios now); to bring it to this kit, build it again" "$1/out" && ! grep -q "WOULD send this kit into attic2" "$1/out" && grep -q "WOULD send this kit into attic1" "$1/out"' _ "$T/ob1" "$RC"; [ "$FAIL" = 0 ] || cat "$T/ob1/out"
+zvm "$T/ob1" --run
+check "--run: the Ubuntu VM has this kit, and the Debian VM was sent nothing: its kit and its stamp are as they were" bash -c '[ "$2" = 0 ] && grep -q "OK    attic1 runs .* now" "$1/out" && [ -f "$1/g/109/root/opt/zradio/kit/guest/install.sh" ] && [ ! -e "$1/g/110/root/opt/zradio/kit" ] && grep -qx "CONTENT=0000000000000000" "$1/g/110/root/usr/local/lib/zradio/kit-version"' _ "$T/ob1" "$RC"; [ "$FAIL" = 0 ] || cat "$T/ob1/out"
+check "…and the last line says who runs the kit and who was left" bash -c 'grep -qE "^== done: attic1 runs [^ ]+; not updated, on another base: attic2 ==$" "$1/out"' _ "$T/ob1"; [ "$FAIL" = 0 ] || tail -3 "$T/ob1/out"
+zvm "$T/ob1" --run
+check "…a second run: up to date, and the same word about the Debian VM" bash -c '[ "$2" = 0 ] && grep -qE "^== up to date: attic1 runs [^ ]+; not updated, on another base: attic2 ==$" "$1/out" && [ ! -e "$1/g/110/root/opt/zradio/kit" ]' _ "$T/ob1" "$RC"; [ "$FAIL" = 0 ] || tail -3 "$T/ob1/out"
+pair "$T/ob2"; mkdir -p "$T/ob2/g/109/root/etc"; echo 'ID="debian"' > "$T/ob2/g/109/root/etc/os-release"; : > "$T/ob2/calls"; zvm "$T/ob2" --run
+check "this node's own VM is the Debian one: its node's part is put right (the hookscript), its kit is not touched, the other VM is updated" bash -c '[ "$2" = 0 ] && grep -q "NOTE  attic1 on nodea is a debian VM" "$1/out" && [ ! -e "$1/g/109/root/opt/zradio/kit" ] && [ -f "$1/g/110/root/opt/zradio/kit/guest/install.sh" ] && grep -qE "^== done: attic2 runs [^ ]+; not updated, on another base: attic1 ==$" "$1/out"' _ "$T/ob2" "$RC"; [ "$FAIL" = 0 ] || cat "$T/ob2/out"
+pair "$T/ob3"; zvm "$T/ob3" --run
+check "a VM that does not say what it is built on (no os-release) is updated, as before" bash -c '[ "$2" = 0 ] && grep -qE "^== done: attic1 attic2 run [^ ]+ ==$" "$1/out"' _ "$T/ob3" "$RC"; [ "$FAIL" = 0 ] || tail -3 "$T/ob3/out"
 finish

@@ -161,7 +161,7 @@ for m in ${POWER[@]+"${POWER[@]}"}; do port_ok "$m" || die "--stick-power '$m': 
 [ $NOPOWER = 0 ] || [ ${#POWER[@]} -eq 0 ] || die "--stick-power and --no-stick-power contradict each other"
 [ $NOUSB = 0 ] || [ ${#POWER[@]} -eq 0 ] || die "--no-usb is a drill without sticks: there is no power to switch (--stick-power)"
 IMAGE_DIR=${IMAGE_DIR%/}
-[[ "$IMAGE_DIR" =~ ^(https?://|file:///)[][A-Za-z0-9._~:/@%+-]+$ ]] || die "--image-dir '$IMAGE_DIR': where the Debian image and its SHA512SUMS are — https://…, or file:///folder for a folder of this node"
+[[ "$IMAGE_DIR" =~ ^(https?://|file:///)[][A-Za-z0-9._~:/@%+-]+$ ]] || die "--image-dir '$IMAGE_DIR': where the Ubuntu image, its SHA256SUMS and SHA256SUMS.gpg are — https://…, or file:///folder for a folder of this node"
 for m in ${USBMAPS[@]+"${USBMAPS[@]}"}; do [[ "$m" =~ ^[A-Za-z][A-Za-z0-9_-]{0,60}$ ]] || die "--usb-mapping '$m'"; done
 [ $NOUSB = 0 ] || [ ${#USBMAPS[@]} -eq 0 ] || die "--no-usb and --usb-mapping contradict each other"
 [ $NOUSB = 0 ] || [ $START = 0 ] || die "--no-usb is a drill: a VM without a stick is not put into a pair (--start)"
@@ -234,9 +234,10 @@ fi
   || bad "no public key in $KEYS: the VM would have no way in (--ssh-keys FILE)"
 case "$IMAGE_DIR" in
   file://*) [ -d "${IMAGE_DIR#file://}" ] || bad "--image-dir $IMAGE_DIR: no such folder on this node";;
-  *) command -v wget >/dev/null 2>&1 || bad "no wget on this node: the Debian image and its checksum list are fetched with it (apt-get install wget; or from a folder of this node: --image-dir file:///folder)"
-    [ "${IMAGE_DIR%%:*}" != http ] || warn "--image-dir $IMAGE_DIR is plain http: nothing protects the image or its checksum list on the way (both come over that link). Yours to decide; https and file:/// do not have that";;
+  *) command -v wget >/dev/null 2>&1 || bad "no wget on this node: the Ubuntu image and its checksum list are fetched with it (apt-get install wget; or from a folder of this node: --image-dir file:///folder)";;
 esac
+command -v gpgv >/dev/null 2>&1 || command -v sqv >/dev/null 2>&1 || bad "neither gpgv nor sqv on this node: Ubuntu's signature on the checksum list is checked with one of them (apt has one; apt-get install gpgv)"
+[ -s "$IMAGE_KEY" ] || bad "the kit's key for Ubuntu's cloud images is not there: $IMAGE_KEY"
 quorum_check
 
 echo "== 1. the sticks on $NODE =="
@@ -306,43 +307,55 @@ done
 
 [ $FAILS -eq 0 ] || { echo "== $FAILS FAIL — nothing was changed =="; exit 1; }
 
-echo "== 2. the Debian image =="
-# What vouches for the image is HTTPS to cloud.debian.org. Debian publishes no signature of SHA512SUMS beside its cloud
-# images (that folder holds the images, their .json files and SHA512SUMS, nothing else: looked at on 2026-11-16), so
-# the list comes from the same server as the image: it catches a download that was damaged or cut short, not a server
-# that lies. A cached image is used only when it is the file its stored checksum was made of, and --run asks the list
-# whether it is still Debian's image (the one under `latest` is replaced every week or two). When the list or the
-# newer image cannot be had, a whole cached image is used, and that is said.
+echo "== 2. the Ubuntu image =="
+# What vouches for the image is Ubuntu's signature on the checksum list beside its cloud images (SHA256SUMS.gpg), made
+# with the key the kit carries: host/ubuntu-cloudimage-key.gpg, "UEC Image Automatic Signing Key",
+# D2EB 4462 6FDD C30B 513D 5BB7 1A5D 6C4C 7DB8 7C81. A list is believed only with that signature, and an image only
+# when it is the file the list names. A cached image is used only when it is the file its stored checksum was made of,
+# and --run asks the list whether it is still Ubuntu's image (the one under `current` is replaced every few days). When
+# the list, its signature or the newer image cannot be had, a whole cached image is used, and that is said.
 img_get() { # img_get <file> <to>: one file of --image-dir
   case "$IMAGE_DIR" in file://*) cp "${IMAGE_DIR#file://}/$1" "$2" 2>/dev/null;; *) wget -q -T 20 -t 2 "$IMAGE_DIR/$1" -O "$2";; esac      # (two tries of 20 s: a server that is not reached must not hold the run)
 }
+signed() { # signed <list> <its detached signature>: made with $IMAGE_KEY, and of this list
+  # With what apt itself verifies with on this node: gpgv (Debian 12, Proxmox 8), or sqv (Debian 13, Proxmox 9: no gpgv).
+  if command -v gpgv >/dev/null 2>&1; then gpgv --keyring "$IMAGE_KEY" "$2" "$1" >/dev/null 2>&1
+  # sqv's policy of today turns the key down for its own signature of 2009 (SHA-1). That signature says nothing here:
+  # the key is the one the kit carries. So the policy of 2023 is asked for; the list's own signature is SHA-512.
+  else sqv --policy-as-of 2023-01-01T00:00:00Z --keyring "$IMAGE_KEY" "$2" "$1" >/dev/null 2>&1; fi
+}
 IMG="$CACHE/$IMAGE_NAME"; HAVE=""          # HAVE: the cached image's checksum, when it is whole
-if [ -s "$IMG" ] && [ -s "$IMG.sha512" ]; then
-  HAVE=$(sha512sum "$IMG" | awk '{ print $1 }')
-  [ "$HAVE" = "$(awk '{ print $1; exit }' "$IMG.sha512")" ] || { warn "the cached image $IMG is not the file its checksum was stored for (damaged, or replaced by hand): it is not used"; HAVE=""; }
+if [ -s "$IMG" ] && [ -s "$IMG.sha256" ]; then
+  HAVE=$(sha256sum "$IMG" | awk '{ print $1 }')
+  [ "$HAVE" = "$(awk '{ print $1; exit }' "$IMG.sha256")" ] || { warn "the cached image $IMG is not the file its checksum was stored for (damaged, or replaced by hand): it is not used"; HAVE=""; }
 fi
 if [ $RUN = 0 ]; then
   if [ -n "$HAVE" ]; then ok "image cached, and whole by its stored checksum: $IMG (${HAVE:0:16}…)"
-    would "ask $IMAGE_DIR/SHA512SUMS whether that is still Debian's image, and download the one there when it is not"
-  else would "download $IMAGE_DIR/$IMAGE_NAME and SHA512SUMS, check, keep under $CACHE"; fi
+    would "ask $IMAGE_DIR/SHA256SUMS, which Ubuntu signs, whether that is still Ubuntu's image, and download the one there when it is not"
+  else would "download $IMAGE_DIR/$IMAGE_NAME, SHA256SUMS and its signature, check, keep under $CACHE"; fi
 else
   mkdir -p "$CACHE" || { bad "cannot make $CACHE"; exit 1; }
-  trap 'rm -f "$CACHE/SHA512SUMS.tmp" "$IMG.tmp"' EXIT          # however this ends, nothing half-downloaded stays in the cache
-  want=""; ! img_get SHA512SUMS "$CACHE/SHA512SUMS.tmp" || want=$(awk -v n="$IMAGE_NAME" '$2 == n { print $1; exit }' "$CACHE/SHA512SUMS.tmp")
+  trap 'rm -f "$CACHE/SHA256SUMS.tmp" "$CACHE/SHA256SUMS.gpg.tmp" "$IMG.tmp"' EXIT          # however this ends, nothing half-downloaded stays in the cache
+  want=""; why="could not be read"
+  if img_get SHA256SUMS "$CACHE/SHA256SUMS.tmp"; then
+    if img_get SHA256SUMS.gpg "$CACHE/SHA256SUMS.gpg.tmp" && signed "$CACHE/SHA256SUMS.tmp" "$CACHE/SHA256SUMS.gpg.tmp"; then
+      why="names no $IMAGE_NAME"; want=$(awk -v n="$IMAGE_NAME" '{ f = $2; sub(/^\*/, "", f) } f == n { print $1; exit }' "$CACHE/SHA256SUMS.tmp")
+    else why="does not carry Ubuntu's signature (SHA256SUMS.gpg beside it, made with the key the kit carries)"; fi
+  fi
   if [ -z "$want" ]; then
-    [ -n "$HAVE" ] || { bad "$IMAGE_DIR/SHA512SUMS could not be read, or names no $IMAGE_NAME: the image's checksum is not known, so it is not downloaded"; exit 1; }
-    warn "$IMAGE_DIR/SHA512SUMS could not be read, or names no $IMAGE_NAME: whether Debian has a newer image is not known. The cached one is used: $IMG (${HAVE:0:16}…)"
+    [ -n "$HAVE" ] || { bad "$IMAGE_DIR/SHA256SUMS $why: the image's checksum is not known, so it is not downloaded"; exit 1; }
+    warn "$IMAGE_DIR/SHA256SUMS $why: whether Ubuntu has a newer image is not known. The cached one is used: $IMG (${HAVE:0:16}…)"
   elif [ "$want" = "$HAVE" ]; then ok "image cached, whole, and still the one at $IMAGE_DIR: $IMG (${HAVE:0:16}…)"
   else
-    got=""; ! img_get "$IMAGE_NAME" "$IMG.tmp" || got=$(sha512sum "$IMG.tmp" | awk '{ print $1 }')
+    got=""; ! img_get "$IMAGE_NAME" "$IMG.tmp" || got=$(sha256sum "$IMG.tmp" | awk '{ print $1 }')
     if [ "$got" = "$want" ]; then
-      mv -f "$IMG.tmp" "$IMG" && echo "$got" > "$IMG.sha512" || { bad "could not put the image into $CACHE"; exit 1; }
-      done_ "image $IMAGE_NAME, sha512 ${got:0:16}… (from $IMAGE_DIR$([ -z "$HAVE" ] || echo ": the image there now, in place of the cached one"))"
+      mv -f "$IMG.tmp" "$IMG" && echo "$got" > "$IMG.sha256" || { bad "could not put the image into $CACHE"; exit 1; }
+      done_ "image $IMAGE_NAME, sha256 ${got:0:16}… (from $IMAGE_DIR$([ -z "$HAVE" ] || echo ": the image there now, in place of the cached one"))"
     elif [ -n "$HAVE" ]; then warn "the newer image at $IMAGE_DIR did not arrive whole ($([ -n "$got" ] && echo "its list says ${want:0:16}…, the file is ${got:0:16}…" || echo "the download failed")). The cached one is used: $IMG (${HAVE:0:16}…)"
     elif [ -z "$got" ]; then bad "the download of $IMAGE_DIR/$IMAGE_NAME failed"; exit 1
-    else bad "sha512 mismatch for $IMAGE_NAME (the list says $want, the file is $got). While Debian puts a new image there the two can differ for a while: later again"; exit 1; fi
+    else bad "sha256 mismatch for $IMAGE_NAME (the list says $want, the file is $got). While Ubuntu puts a new image there the two can differ for a while: later again"; exit 1; fi
   fi
-  rm -f "$CACHE/SHA512SUMS.tmp" "$IMG.tmp"; trap - EXIT
+  rm -f "$CACHE/SHA256SUMS.tmp" "$CACHE/SHA256SUMS.gpg.tmp" "$IMG.tmp"; trap - EXIT
 fi
 
 echo "== 3. the cloud-init file $SNIPDIR/$NAME-zradio.yaml =="
@@ -351,7 +364,7 @@ mk_user_data() {
   kit64=$(kit_tar | base64 -w 76 | sed 's/^/      /')
   cat <<EOF
 #cloud-config
-# $NAME: one radio VM of a zradio pair (ha_zradio's install.sh on $NODE, $(date -u +%F)). Debian 13 generic; root over keys
+# $NAME: one radio VM of a zradio pair (ha_zradio's install.sh on $NODE, $(date -u +%F)). Ubuntu 26.04; root over keys
 # only. The kit's files are put here; install.sh on the node runs the kit's installer through the guest agent.
 hostname: $NAME
 disable_root: false

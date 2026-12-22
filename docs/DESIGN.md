@@ -318,10 +318,12 @@ minute on both VMs, is the line for monitoring: who serves, which copy each hold
    addresses, the address).
 1. The node's sticks are found, and each gets a line in the VM's config that names it by what it is
    (`usb0: host=<vendor>:<product>`), or by its socket (`host=<bus>-<port>`) where two sticks have the same id.
-2. Debian 13's generic cloud image is downloaded and checked against the `SHA512SUMS` beside it. Debian signs
-   neither; HTTPS is what vouches for them. A cached image is checked against the checksum kept with it before it is
-   used, and a run asks the list whether the image is still Debian's current one. Where that cannot be had, a whole
-   cached image is used, and the run says so.
+2. Ubuntu 26.04's cloud image is downloaded and checked against the `SHA256SUMS` beside it. That list is believed
+   only with Ubuntu's signature on it (`SHA256SUMS.gpg`), made with the key the kit carries
+   (`host/ubuntu-cloudimage-key.gpg`) and checked with what the node's apt verifies with: `gpgv`, or `sqv` on
+   Proxmox 9. A cached image is checked against the checksum kept with it before it is used, and a run asks the list
+   whether the image is still Ubuntu's current one. Where that cannot be had, a whole cached image is used, and the
+   run says so.
 3. A cloud-init file is written: root's keys, the guest agent, the kit's `guest/` folder. A snippets storage that
    has a folder but not "snippets" in its content gets it added. The kit's hookscript goes into the same storage.
 4. The VM is created: started at every boot of the node, with a virtual watchdog and the hookscript. Its tag is `zradio-building`
@@ -340,8 +342,20 @@ The second node finds the first VM by its `zradio` tag and reads its conf throug
 address, the router id, the ports, the sync's time, the election's mode, the pinned versions. An option of the
 second run that says otherwise is refused.
 
-The install reaches: GitHub (the kit, Home Assistant's USB lists), cloud.debian.org (the image), Debian's mirrors
-(packages), docker.io (the Z-Wave JS UI image) and PyPI (zigpy-cli).
+The install reaches: GitHub (the kit, Home Assistant's USB lists), cloud-images.ubuntu.com (the image), Ubuntu's mirrors (packages), docker.io (the Z-Wave JS UI image) and PyPI (zigpy-cli).
+
+**The VM's Linux is Ubuntu 26.04**, with nothing of Ubuntu Pro in the kit: a subscription is the owner's to attach.
+Its updates are Ubuntu's defaults (security updates by themselves, no reboot by themselves). Ubuntu's `needrestart`
+would restart services after an upgrade; the kit tells it to leave the pair's alone (keepalived, ser2net, the
+`zradio-*` units: `/etc/needrestart/conf.d/zradio.conf`), because a restart of keepalived on the VM that serves is a
+failover. So is a restart of `systemd-networkd`, which Ubuntu does at every upgrade of its `systemd` package:
+networkd removes each address it did not set itself, the floating address among them, and keepalived then hands the
+role to its peer. The kit's installer sets `KeepConfiguration=static` for the pair's interface (a drop-in beside the
+interface's own `.network` file, `zradio-keep.conf`), and with that networkd leaves the address where it is. A radio
+VM is rebooted by a person, the standby first. Ubuntu also loads no watchdog driver by itself (its
+kernel package blacklists them all), so the kit's udev rule asks for the virtual watchdog's by name
+(`/etc/udev/rules.d/99-zradio-watchdog.rules`): without it the VM would have a watchdog device and nothing feeding
+or obeying it.
 
 **Addresses.** The floating address is the only one asked for. Each VM boots on DHCP, and its in-VM installer writes
 the address it got into its `zradio.conf` (`SELF`). From then on that address is fixed as far as the pair goes:
@@ -386,13 +400,13 @@ not an answer: it belongs on the command line.
 | `--stick-power HUB:PORT` (repeatable), `--no-stick-power` | the hub ports that switch this node's sticks' power ("The start, the sticks' power, and a stick that stays away"); none |
 | `--ssh-keys FILE` | root's keys in the VM (default: the node's `authorized_keys`) |
 | `--conf KEY=VALUE` (repeatable) | a line for a new VM's `zradio.conf`: one of that file's keys that has no option of its own ([zradio.conf.example](../zradio.conf.example)). An update keeps the VM's own file |
-| `--image-dir URL` | where the Debian image and its `SHA512SUMS` are (default: cloud.debian.org): `https://…`, `file:///folder` on the node, or `http://…` with a note |
+| `--image-dir URL` | where the Ubuntu image, its `SHA256SUMS` and `SHA256SUMS.gpg` are (default: cloud-images.ubuntu.com): `https://…`, `http://…` or `file:///folder` on the node. Ubuntu's signature is asked of every one |
 | `--update NAME` | which radio VM of this node to update, where there are several |
 | `--no-usb`, `--allow-no-radios` | a VM without sticks, to try the installer beside a running setup |
 | `--sticks` | list the node's sticks and stop |
 | `--third-vote A.B.C.D`, `--third-vote-port N`, `--third-vote-hostkey KEY` | not a VM: the third vote (below). The line the third machine prints has all three |
 
-**Without Proxmox:** `bash guest/install.sh --conf zradio.conf --initial-role … --run` on two Debian 13 machines,
+**Without Proxmox:** `bash guest/install.sh --conf zradio.conf --initial-role … --run` on two Ubuntu 26.04 machines,
 then the `zradio-sync trust` line each prints, run on the other, then `systemctl start zradio.target` on both. A
 conf without `SELF` takes the machine's own address; one without `PEER` is a VM with no peer yet (`guest/install.sh
 --peer A.B.C.D --run` adds it). A newer kit is put in place the same way: `bash guest/install.sh --run` from it, on
@@ -570,6 +584,9 @@ choice does not.
 ## Updating (`host/update.sh`)
 
 `./install.sh` (or the install line) on a node whose radio VM exists updates that VM and the pair's other one.
+A VM on another base than the kit's (a Debian VM of a kit before 2026-12; `ID` in its `/etc/os-release`) is not
+updated: this kit's installer is for Ubuntu. It keeps the kit it has and stays in the pair until it is built again,
+and the run says so.
 Each VM's kit has a stamp, `/usr/local/lib/zradio/kit-version`: `VERSION` for people, and `CONTENT`, a hash of every
 file the VM installs from the kit (`guest/lib/zradio-kit-stamp.sh`). A VM whose `CONTENT` is this kit's is up to date
 and left alone. Otherwise the kit is sent into it through the guest agent, in pieces (Proxmox takes at most 64 KiB per
@@ -626,7 +643,7 @@ The tests are for development. A release's archive, which is what `get.sh` puts 
 | `sudo ZRADIO_THROWAWAY=1 bash tests/timer-real.sh` (a throwaway Linux) | the nightly timer across a change of its time | systemd, a timer like `zradio-sync.timer`, `daemon-reload` | the installer (`t-install.sh` holds it to the order shown) |
 
 `bash tests/check-pins.sh` (docker, the network) is not a test of the kit but of what it pins where Dependabot cannot
-see it: the Z-Wave JS UI image (the Node.js inside it), zigpy-cli and Debian 13, against their makers' end-of-life
+see it: the Z-Wave JS UI image (the Node.js inside it), zigpy-cli, Ubuntu 26.04 and Debian 13, against their makers'
 dates, and the image's pinned digest against what the registry answers for its tag. An end of life, or one within
 60 days, fails; a newer release is a warning, because a version that writes sticks is taken only after a sync with
 it was seen on a pair. It runs weekly in CI and whenever a pin changes.

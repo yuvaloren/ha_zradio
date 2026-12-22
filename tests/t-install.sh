@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # t-install.sh — guest/install.sh against a fake radio VM: every path it writes under a temp root
-# (ZRADIO_INSTALL_ROOT); systemctl, apt-get, dpkg-query, keepalived, podman, id and ip are fakes on PATH (recorded);
+# (ZRADIO_INSTALL_ROOT); systemctl, apt-get, dpkg-query, keepalived, podman, networkctl, id and ip are fakes on PATH (recorded);
 # zradio-detect is a fake that writes the radios.conf / radios.json a detection would (its own tests: t-detect.sh);
 # the zigpy venv is made by a fake. zradio-render, zradio-sync (keys) and the common loader are the real ones.
 . "$(dirname "$0")/lib.sh"
@@ -195,10 +195,47 @@ vm "$T/ci"; mkdir -p "$T/ci/root/etc/cloud"; inst "$T/ci" --conf "$T/ci/my.conf"
 check "cloud-init here: a drop-in keeps the SSH host keys at a boot it takes for a new instance (ssh_deletekeys: false), 0644" bash -c '[ "$2" = 0 ] && grep -qx "ssh_deletekeys: false" "$1/root/etc/cloud/cloud.cfg.d/90-zradio-keep-host-keys.cfg" && [ "$(stat -c %a "$1/root/etc/cloud/cloud.cfg.d/90-zradio-keep-host-keys.cfg")" = 644 ]' _ "$T/ci" "$RC"
 inst "$T/ci" --run
 check "…run again: current" bash -c 'grep -q "/etc/cloud/cloud.cfg.d/90-zradio-keep-host-keys.cfg is current" "$1/out"' _ "$T/ci"
+vm "$T/w0"; inst "$T/w0" --conf "$T/w0/my.conf" --run
 vm "$T/wd"; : > "$T/wd/watchdog"; ZRADIO_INSTALL_WATCHDOG="$T/wd/watchdog" inst "$T/wd" --conf "$T/wd/my.conf" --run
 check "a watchdog device: systemd feeds it (RuntimeWatchdogSec=30s), and systemd is re-executed to take it now" bash -c '[ "$2" = 0 ] && grep -q "^RuntimeWatchdogSec=30s$" "$1/root/etc/systemd/system.conf.d/90-zradio-watchdog.conf" && grep -q "^systemctl daemon-reexec" "$1/calls"' _ "$T/wd" "$RC"
 : > "$T/wd/calls"; ZRADIO_INSTALL_WATCHDOG="$T/wd/watchdog" inst "$T/wd" --run
 check "…run again: nothing changed, systemd not re-executed" bash -c '[ "$2" = 0 ] && ! grep -q "daemon-reexec" "$1/calls" && grep -q "/etc/systemd/system.conf.d/90-zradio-watchdog.conf is current" "$1/out"' _ "$T/wd" "$RC"
+check "…the device was there: its driver is not asked for again" bash -c '! grep -q "^modprobe i6300esb" "$1/calls"' _ "$T/wd"
+check "the watchdog's driver is asked for by name whenever udev sees the device (Ubuntu blacklists watchdog drivers, and modules-load.d obeys that)" bash -c 'grep -qx "ACTION==\"add\", SUBSYSTEM==\"pci\", ATTR{vendor}==\"0x8086\", ATTR{device}==\"0x25ab\", RUN+=\"/sbin/modprobe i6300esb\"" "$1/root/etc/udev/rules.d/99-zradio-watchdog.rules"' _ "$T/wd"
+check "…and once by this run, where the device is not there yet" bash -c '[ "$(grep -c "^modprobe i6300esb$" "$1/calls")" = 1 ]' _ "$T/w0"
+check "…report mode asks for nothing" bash -c '! grep -q "^modprobe" "$1/calls" && grep -q "WOULD install /etc/udev/rules.d/99-zradio-watchdog.rules" "$1/out"' _ "$T/r"
+echo "-- the floating address outlives a restart of systemd-networkd (KeepConfiguration for the pair's interface)"
+KD=/etc/systemd/network/10-netplan-eth1.network.d/zradio-keep.conf
+vm "$T/kw"; inst "$T/kw" --conf "$T/kw/my.conf" --run
+check "--run on a new VM: the drop-in beside eth1's own .network file, 0644, [Network] KeepConfiguration=static" bash -c 'f="$1/root$2"; [ "$(stat -c %a "$f")" = 644 ] && [ "$(grep -v "^#" "$f" | tr "\n" " ")" = "[Network] KeepConfiguration=static " ] && grep -q "DONE  $2 installed (644)" "$1/out"' _ "$T/kw" "$KD"
+check "…put in force with one networkctl reload, and read back from networkd: said" bash -c '[ "$(grep -c "^networkctl reload$" "$1/calls")" = 1 ] && grep -q "DONE  systemd-networkd read $2 (networkctl reload): the address stayed where it was" "$1/out" && grep -q "OK    the floating address stays on eth1 when systemd-networkd restarts or reconfigures it (KeepConfiguration=static in force)" "$1/out"' _ "$T/kw" "$KD"
+check "…the interface is the one keepalived holds the address on (the rendered keepalived.conf), not the first one" bash -c 'grep -q "^    interface eth1$" "$1/root/etc/keepalived/keepalived.conf" && ! ls "$1"/root/etc/systemd/network/ | grep -q eth0' _ "$T/kw"
+inst "$T/kw" --conf "$T/kw/my.conf" --run
+check "a second run: the drop-in is current, no second reload, still said to be in force" bash -c '[ "$2" = 0 ] && grep -q "OK    $3 is current" "$1/out" && [ "$(grep -c "^networkctl reload$" "$1/calls")" = 1 ] && grep -q "KeepConfiguration=static in force" "$1/out"' _ "$T/kw" "$RC" "$KD"
+vm "$T/kr"; inst "$T/kr" --conf "$T/kr/my.conf"
+check "report mode: WOULD install the drop-in, nothing written, no reload" bash -c 'grep -q "WOULD install $2 (644)" "$1/out" && [ ! -e "$1/root/etc/systemd" ] && ! grep -q "^networkctl reload" "$1/calls"' _ "$T/kr" "$KD"
+vm "$T/k9"; printf 'IFACE=eth9\n' >> "$T/k9/my.conf"; inst "$T/k9" --conf "$T/k9/my.conf" --run
+check "IFACE=eth9 in the conf: the drop-in is for eth9's file" bash -c '[ -f "$1/root/etc/systemd/network/10-netplan-eth9.network.d/zradio-keep.conf" ] && [ ! -e "$1/root/etc/systemd/network/10-netplan-eth1.network.d" ] && grep -q "stays on eth9" "$1/out"' _ "$T/k9"
+vm "$T/kn"; rm -f "$T/kn/networkd"; inst "$T/kn" --conf "$T/kn/my.conf" --run
+check "systemd-networkd does not run here: exit 0, said with networkctl's own words, no drop-in, no reload" bash -c '[ "$2" = 0 ] && grep -q "OK    systemd-networkd does not configure eth1 here (Cannot get network/netdev file for link if systemd-networkd is not running.): nothing to set" "$1/out" && [ ! -e "$1/root/etc/systemd/network" ] && ! grep -q "^networkctl reload" "$1/calls"' _ "$T/kn" "$RC"
+vm "$T/ku"; : > "$T/ku/net-unmanaged"; inst "$T/ku" --conf "$T/ku/my.conf" --run
+check "no .network file matches the interface: the same, with that said" bash -c '[ "$2" = 0 ] && grep -q "does not configure eth1 here (Link .eth1. has no associated network file.)" "$1/out" && [ ! -e "$1/root/etc/systemd/network" ]' _ "$T/ku" "$RC"
+vm "$T/kc"; rm -f "$T/kc/bin/networkctl"; inst "$T/kc" --conf "$T/kc/my.conf" --run
+check "no networkctl at all (unless this machine has one): exit 0, nothing written" bash -c 'command -v networkctl >/dev/null && exit 0; [ "$2" = 0 ] && grep -q "no systemd-networkd on this machine (no networkctl)" "$1/out" && [ ! -e "$1/root/etc/systemd/network" ]' _ "$T/kc" "$RC"
+vm "$T/ka"; printf 'KeepConfiguration=true\n' >> "$T/ka/net-file"; inst "$T/ka" --conf "$T/ka/my.conf" --run
+check "the interface's own file keeps addresses already (KeepConfiguration=true): said, no drop-in of the kit's, no reload" bash -c '[ "$2" = 0 ] && grep -q "OK    eth1 keeps its addresses when systemd-networkd restarts already (KeepConfiguration=true in /run/systemd/network/10-netplan-eth1.network): no drop-in" "$1/out" && [ ! -e "$1/root/etc/systemd/network" ] && ! grep -q "^networkctl reload" "$1/calls"' _ "$T/ka" "$RC"
+vm "$T/kf"; : > "$T/kf/reload-fail"; inst "$T/kf" --conf "$T/kf/my.conf" --run
+check "networkctl reload fails: a FAIL that says what that means, exit 1, the drop-in in place" bash -c '[ "$2" != 0 ] && grep -q "FAIL  $3 is in place but systemd-networkd does not show it in force for eth1" "$1/out" && grep -q "hands the radios to the other VM" "$1/out" && [ -f "$1/root$3" ] && ! grep -q "in force)" "$1/out"' _ "$T/kf" "$RC" "$KD"
+rm -f "$T/kf/reload-fail"; inst "$T/kf" --conf "$T/kf/my.conf" --run
+check "…and the next run, with the drop-in there but never read: reloads, and it is in force" bash -c '[ "$2" = 0 ] && grep -q "OK    $3 is current" "$1/out" && [ "$(grep -c "^networkctl reload$" "$1/calls")" = 2 ] && grep -q "KeepConfiguration=static in force" "$1/out"' _ "$T/kf" "$RC" "$KD"
+
+echo "-- Ubuntu's needrestart is kept off the pair's services"
+vm "$T/nr"; mkdir -p "$T/nr/root/etc/needrestart/conf.d"; inst "$T/nr" --conf "$T/nr/my.conf" --run
+check "needrestart is on this VM: the kit's file goes into its conf.d, and names keepalived, ser2net and the kit's units as not to be restarted" bash -c '[ "$2" = 0 ] && f="$1/root/etc/needrestart/conf.d/zradio.conf" && cmp -s "$f" "$3/guest/lib/needrestart-zradio.conf" && for s in keepalived ser2net zradio; do grep -qxF "\$nrconf{override_rc}{qr(^$s)} = 0;" "$f" || exit 1; done' _ "$T/nr" "$RC" "$KIT"
+check "…and it is Perl that reads as needrestart reads it: three services set to 0" bash -c 'command -v perl >/dev/null || exit 0; [ "$(perl -e "use strict; our %nrconf; my \$f = shift; eval do { local(@ARGV, \$/) = \$f; <> }; die \$@ if \$@; print join q( ), values %{\$nrconf{override_rc}}" "$1/guest/lib/needrestart-zradio.conf")" = "0 0 0" ]' _ "$KIT"
+check "no needrestart on a VM (the first one above): the kit makes no folder for it" bash -c '[ ! -e "$1/root/etc/needrestart" ]' _ "$T/w"
+check "the kit's own package installs do not let needrestart restart anything in passing" bash -c 'grep -q "NEEDRESTART_SUSPEND=1 apt-get install" "$1/guest/install.sh"' _ "$KIT"
+
 echo "-- zigpy: the release the conf pins is the one installed — on a VM that was installed before, too"
 check "a new venv is stamped with the release it holds" eq "$(cat "$T/w/root/opt/zradio/zigpy/zradio-pin" 2>/dev/null)" "zigpy-cli==2.0.0"
 check "the kit's set of libraries (guest/lib/zigpy-constraints.txt) is for the release the kit pins, and names zigpy and zigpy-znp" bash -c 'v=$(sed -n "s/^ *ZIGPY_VERSION=\([0-9][0-9a-z.]*\)$/\1/p" "$1/guest/lib/zradio-common.sh" | head -n 1) && [ -n "$v" ] && grep -qx "zigpy-cli==$v" "$1/guest/lib/zigpy-constraints.txt" && grep -q "^zigpy==[0-9]" "$1/guest/lib/zigpy-constraints.txt" && grep -q "^zigpy-znp==[0-9]" "$1/guest/lib/zigpy-constraints.txt"' _ "$KIT"

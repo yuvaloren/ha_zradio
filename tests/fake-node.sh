@@ -7,9 +7,11 @@
 #   nodea's sticks hang off a hub in port 2 of a hub with two faces (1-3: USB 2, 2-4: USB 3), as on the reference
 #   pair's nodes; the kernel's switch for a port is <sys>/<hub>:1.0/<hub>-port<n>/disable (dark: 1-3's port 2 is off).
 #   qm set --hookscript and qm create --hookscript write the VM's hookscript line into its file under <dir>/pve.
-#   the Debian image: the cache holds the one the web's list names (nothing to download). Knobs, files in <dir>:
+#   the Ubuntu image: the cache holds the one the web's list names (nothing to download). The list is signed, with
+#     a key made for this run (gpg; <FAKE_KEYHOME>/pub.gpg is what install.sh is told to trust). Knobs, files in <dir>:
 #     web (the image the web has now, when it is another one), sum (the checksum its list gives instead of the
-#     true one), list-fail (the list cannot be read), image-fail (the image's download breaks off halfway)
+#     true one), list-fail (the list cannot be read), image-fail (the image's download breaks off halfway),
+#     sig-fail (the list's signature cannot be read), sig-bad (the signature is of another list)
 #   canned guests (the default): cloud-init, systemctl, zradio-sync and zradio-serve in the VM are fakes, and the
 #     kit's installer "runs" by copying <dir>/install.log and install.rc into place.          knobs: files in <dir>
 #     The VM's conf is the one cloud-init wrote; one without SELF (a VM on DHCP) gets the address in <dir>/lease.
@@ -35,8 +37,12 @@ node() {
   [ "$sticks" != dark ] || echo 1 > "$d/sys/1-3:1.0/1-3-port2/disable"
   echo '[]' > "$d/usbmap.json"; echo '[]' > "$d/vms.json"
   echo '[{"storage":"local","type":"dir","content":"images,snippets,iso,vztmpl","path":"'"$d"'/store"},{"storage":"local-zfs","type":"zfspool","content":"images,rootdir"}]' > "$d/storages.json"
-  echo image-from-the-web > "$d/cache/debian-13-generic-amd64.qcow2"; sha512sum < "$d/cache/debian-13-generic-amd64.qcow2" | cut -d' ' -f1 > "$d/cache/debian-13-generic-amd64.qcow2.sha512"
-  printf '== 2. keepalived and ser2net (Debian'"'"'s packages) ==\nOK    keepalived 2.3.3 installed\nDONE  the radios are detected and named\n== installed ==\n' > "$d/install.log"
+  echo image-from-the-web > "$d/cache/resolute-server-cloudimg-amd64.img"; sha256sum < "$d/cache/resolute-server-cloudimg-amd64.img" | cut -d' ' -f1 > "$d/cache/resolute-server-cloudimg-amd64.img.sha256"
+  # one signing key for the whole run (a key takes a moment to make), beside the first node's folder
+  FAKE_KEYHOME=${FAKE_KEYHOME:-$(dirname "$d")/.zradio-imagekey}
+  [ -s "$FAKE_KEYHOME/pub.gpg" ] || { mkdir -p "$FAKE_KEYHOME" && chmod 700 "$FAKE_KEYHOME" && gpg --homedir "$FAKE_KEYHOME" --batch --quiet --passphrase '' --quick-generate-key 'zradio tests: image key' ed25519 sign never > /dev/null 2>&1 \
+    && gpg --homedir "$FAKE_KEYHOME" --batch --export > "$FAKE_KEYHOME/pub.gpg"; }
+  printf '== 2. keepalived and ser2net ==\nOK    keepalived 2.3.3 installed\nDONE  the radios are detected and named\n== installed ==\n' > "$d/install.log"
   echo 0 > "$d/install.rc"; echo "done" > "$d/ci-status"; printf 'ZWAVE=synced\nZIGBEE=synced\n' > "$d/radios.conf"
   local rec; rec="echo \"\$(basename \$0) \$*\" >> '$d/calls'"
   fake "$d/bin" id 'case "${1:-}" in -u) echo 0;; *) command -p id "$@";; esac'
@@ -51,7 +57,9 @@ node() {
   fake "$d/bin" wget "$rec; out=\${*: -1}; web() { cat '$d/web' 2>/dev/null || echo image-from-the-web; }
     u=; for a; do case \"\$a\" in *://*) u=\$a;; esac; done      # the URL, wherever the options put it
     case \"\$u\" in
-      */SHA512SUMS) [ ! -f '$d/list-fail' ] || { : > \"\$out\"; exit 4; }; printf '%s  debian-13-generic-amd64.qcow2\n' \"\$(cat '$d/sum' 2>/dev/null || web | sha512sum | cut -d' ' -f1)\" > \"\$out\";;
+      */SHA256SUMS) [ ! -f '$d/list-fail' ] || { : > \"\$out\"; exit 4; }; printf '%s *resolute-server-cloudimg-amd64.img\n' \"\$(cat '$d/sum' 2>/dev/null || web | sha256sum | cut -d' ' -f1)\" > \"\$out\"; cp \"\$out\" '$d/last-list';;
+      */SHA256SUMS.gpg) [ ! -f '$d/sig-fail' ] || { : > \"\$out\"; exit 4; }; src='$d/last-list'; [ ! -f '$d/sig-bad' ] || { echo another list > '$d/other-list'; src='$d/other-list'; }
+        gpg --homedir '$FAKE_KEYHOME' --batch --yes --quiet --pinentry-mode loopback --passphrase '' -o \"\$out\" --detach-sign \"\$src\" 2>/dev/null;;
       *) [ ! -f '$d/image-fail' ] || { web | head -c 5 > \"\$out\"; exit 4; }; web > \"\$out\";;
     esac"
   fake "$d/bin" qm "$rec; [ ! -f '$d/qm-fail' ] || exit 1; case \"\$1\" in create) '$d/bin/vmreg' create \"\${@:2}\";; start) '$d/bin/vmreg' start \"\$2\";; set) '$d/bin/vmreg' set \"\${@:2}\";; esac; exit 0"
@@ -173,8 +181,8 @@ peer_dhcp() { # peer_dhcp <dir> <vmid> <name>: that first VM as one on DHCP — 
   vmconf "$1" "nodeb/$2" "name: $3" "net0: virtio=BC:24:11:00:00:01,bridge=vmbr1" "ipconfig0: ip=dhcp" "tags: zradio"
   : > "$1/calls"
 }
-zvm() { local d=$1; shift; PATH="$d/bin:$PATH" ZRADIO_VM_SYS="$d/sys$([ "${FAKE_NODE:-nodea}" = nodea ] || echo "-$FAKE_NODE")" ZRADIO_VM_NET="$d/net" ZRADIO_VM_PVE="$d/pve" ZRADIO_VM_CACHE="$d/cache" ZRADIO_VM_WAIT=0 ZRADIO_VM_POLL=0 ZRADIO_VM_KEYS="$d/keys" bash "$TOOL" "$@" > "$d/out" 2>&1 < /dev/null; RC=$?; }   # nobody there to answer
-ask() { local d=$1; shift; PATH="$d/bin:$PATH" ZRADIO_VM_ASK=1 ZRADIO_VM_SYS="$d/sys$([ "${FAKE_NODE:-nodea}" = nodea ] || echo "-$FAKE_NODE")" ZRADIO_VM_NET="$d/net" ZRADIO_VM_PVE="$d/pve" ZRADIO_VM_CACHE="$d/cache" ZRADIO_VM_WAIT=0 ZRADIO_VM_POLL=0 ZRADIO_VM_KEYS="$d/keys" bash "$TOOL" "$@" > "$d/out" 2>&1; RC=$?; }   # answers on stdin (a here-string, not a pipe: RC must be this shell's)
+zvm() { local d=$1; shift; PATH="$d/bin:$PATH" ZRADIO_VM_SYS="$d/sys$([ "${FAKE_NODE:-nodea}" = nodea ] || echo "-$FAKE_NODE")" ZRADIO_VM_NET="$d/net" ZRADIO_VM_PVE="$d/pve" ZRADIO_VM_CACHE="$d/cache" ZRADIO_VM_IMAGE_KEY="$FAKE_KEYHOME/pub.gpg" ZRADIO_VM_WAIT=0 ZRADIO_VM_POLL=0 ZRADIO_VM_KEYS="$d/keys" bash "$TOOL" "$@" > "$d/out" 2>&1 < /dev/null; RC=$?; }   # nobody there to answer
+ask() { local d=$1; shift; PATH="$d/bin:$PATH" ZRADIO_VM_ASK=1 ZRADIO_VM_SYS="$d/sys$([ "${FAKE_NODE:-nodea}" = nodea ] || echo "-$FAKE_NODE")" ZRADIO_VM_NET="$d/net" ZRADIO_VM_PVE="$d/pve" ZRADIO_VM_CACHE="$d/cache" ZRADIO_VM_IMAGE_KEY="$FAKE_KEYHOME/pub.gpg" ZRADIO_VM_WAIT=0 ZRADIO_VM_POLL=0 ZRADIO_VM_KEYS="$d/keys" bash "$TOOL" "$@" > "$d/out" 2>&1; RC=$?; }   # answers on stdin (a here-string, not a pipe: RC must be this shell's)
 vmconf() { printf '%s\n' "${@:3}" > "$1/pve/nodes/${2%%/*}/qemu-server/${2##*/}.conf"; }      # vmconf <dir> <node>/<id> <lines…>
 peer_vm() { # peer_vm <dir> <vmid> <name> <initial role> [radios.conf lines…]: the pair's first VM, on nodeb, installed and running (canned)
   local d=$1 id=$2 name=$3 role=$4 R="$1/g/$2/root"; shift 4

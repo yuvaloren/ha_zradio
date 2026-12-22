@@ -14,7 +14,7 @@ jobs:
         with:
           persist-credentials: false      # the steps below run the repository's own scripts: no token is left for them
       - name: tools
-        run: sudo apt-get update -q && sudo apt-get install -y -q shellcheck python3-yaml openssh-client ser2net socat keepalived jq
+        run: sudo apt-get update -q && sudo apt-get install -y -q shellcheck python3-yaml openssh-client ser2net socat keepalived jq sqv
       - name: shellcheck
         run: bash tests/shellcheck.sh
       - name: the tests (fakes only, no hardware)

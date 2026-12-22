@@ -8,6 +8,8 @@
 # its sticks named directly (host=) where kit 0.1.0 had named them through USB mappings. It needs no answer from any
 # VM, so it is put right on a VM that is stopped too; the stick lines are changed only on a stopped one — stopped as its
 # node says now (vm_state), not as the cluster's list has it.
+# A VM on another base than the kit's (a Debian VM of a kit before 2026-12) is not updated: this kit's installer is
+# for Ubuntu. It keeps its kit and stays in the pair until it is built again.
 
 if [ -n "$UPDATE" ]; then
   U=$(printf '%s\n' "$MINE" | awk -v n="$UPDATE" '$2 == n')
@@ -52,8 +54,12 @@ esac
 # the pair's floating address is looked up here too: every end of this run names it, with the line for Home Assistant
 # shellcheck disable=SC2086  # HA is five words
 ha_say() { [ -z "$HA" ] || ha_lines $HA; }
+kit_line() { # the run's last line: who runs this kit now, and who was left on another base
+  case ${#ONKIT[@]} in 0) printf 'no VM runs %s' "$KIT_VERSION";; 1) printf '%s runs %s' "${ONKIT[0]}" "$KIT_VERSION";; *) printf '%s run %s' "${ONKIT[*]}" "$KIT_VERSION";; esac
+  [ ${#OTHERBASE[@]} -eq 0 ] || printf '; not updated, on another base: %s' "${OTHERBASE[*]}"
+}
 # what each one runs now
-TODO=() STOPPED=() SERVES="" HA=""      # HA: what ha_lines takes, from the first VM that answers
+TODO=() STOPPED=() OTHERBASE=() ONKIT=() SERVES="" HA=""      # HA: what ha_lines takes, from the first VM that answers
 for t in "${TARGETS[@]}"; do
   read -r tn ti tname <<< "$t"
   if ! agent_up "$tn" "$ti"; then
@@ -68,6 +74,13 @@ for t in "${TARGETS[@]}"; do
     zp=$(kv HA_ZWAVE_PORT "$st"); gp=$(kv HA_ZIGBEE_PORT "$st")
     HA="$hv ${zp:-6639} ${gp:-6638} $([ "$(kv HA_ZWAVE "$st")" = none ] && echo 0 || echo 1) $([ "$(kv HA_ZIGBEE "$st")" = none ] && echo 0 || echo 1)"
   fi
+  tos=$(kv OS "$st")
+  if [ -n "$tos" ] && [ "$tos" != ubuntu ]; then
+    OTHERBASE+=("$tname")
+    warn "$tname on $tn is a $tos VM (${tv:-a kit from before versions were kept}): this kit's installer is for Ubuntu and is not run in it. $tname keeps its kit and stays in the pair$([ "$(kv SERVING "$st")" = yes ] && echo " (it serves the radios now)"); to bring it to this kit, build it again"
+    continue
+  fi
+  ONKIT+=("$tname")
   if [ "$tc" = "$KIT_CONTENT" ]; then ok "$tname on $tn runs this kit already: $tv"
   else
     ok "$tname on $tn runs ${tv:+$tv, }$([ -n "$tc" ] && echo "not this kit" || echo "a kit from before versions were kept")$([ "$(kv SERVING "$st")" = yes ] && echo " — it serves the radios now")"
@@ -78,7 +91,7 @@ done
 
 if [ ${#TODO[@]} -eq 0 ] && { [ "$HOST_CHANGES" = 0 ] || [ $RUN = 1 ]; }; then
   if [ ${#STOPPED[@]} -gt 0 ]; then echo "== done on $NODE; not looked at, because not running: ${STOPPED[*]} =="
-  else echo "== up to date: $(for t in "${TARGETS[@]}"; do read -r _ _ tname <<< "$t"; printf '%s ' "$tname"; done)run $KIT_VERSION =="; fi
+  else echo "== up to date: $(kit_line) =="; fi
   ha_say
   exit 0
 fi
@@ -106,6 +119,6 @@ for t in "${TODO[@]}"; do
   fi
 done
 [ $FAILS -eq 0 ] || { echo "== $FAILS FAIL =="; exit 1; }
-echo "== done: $(for t in "${TARGETS[@]}"; do read -r _ _ tname <<< "$t"; printf '%s ' "$tname"; done)run $KIT_VERSION =="
+echo "== done: $(kit_line) =="
 ha_say
 exit 0

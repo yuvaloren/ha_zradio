@@ -30,7 +30,7 @@
 # What --run does, in order:
 #   1. the kit's files: /usr/local/sbin/zradio-* (0755 root: keepalived's enable_script_security wants root-owned
 #      scripts nobody else can write), /usr/local/lib/zradio/, /etc/zradio/zradio.conf (from --conf)
-#   2. Debian packages: keepalived, ser2net. A package that starts its service at install is stopped again and
+#   2. packages: keepalived, ser2net. A package that starts its service at install is stopped again and
 #      ser2net is disabled at boot — only zradio-serve.service ever starts it.
 #   3. the radios: zradio-detect --write (which sticks, which family, what the kit does with each; the names
 #      /dev/zradio-zwave and /dev/zradio-zigbee). Skipped when radios.conf exists (--detect looks again).
@@ -52,6 +52,8 @@
 #      and the watcher are restarted when a file they read changed — while no sync runs here, because a restart ends
 #      what they started; a timer whose file changed is restarted; a unit of the target that is not running (new in
 #      this kit) is started. keepalived and a serving ser2net are never restarted here: the notes say what to do.
+#      And the floating address is made to outlive systemd-networkd: a drop-in beside the .network file of the pair's
+#      interface, KeepConfiguration=static, put in force with `networkctl reload` (keep_address below says why).
 #   7. this VM's sync key (made if missing) and its two PUBLIC keys, with the line to run on the other VM.
 # Refused before anything is changed: not root; a missing sibling file; a conf that does not check (a key that is not
 # one of its own; a time systemd does not take: systemd-analyze calendar).
@@ -59,7 +61,7 @@
 # ZRADIO_INSTALL_DETECT, ZRADIO_INSTALL_ZIGPY_SETUP (called with the venv's folder and the release),
 # ZRADIO_INSTALL_WATCHDOG (the device), ZRADIO_INSTALL_SYSCTL, ZRADIO_INSTALL_HOSTKEY (this VM's public host key),
 # ZRADIO_INSTALL_RESTART_WAIT (s to wait for a running sync before a restart), ZRADIO_IP (the `ip` command), and
-# systemctl / apt-get / dpkg-query / keepalived / podman / systemd-analyze on PATH.
+# systemctl / apt-get / dpkg-query / keepalived / podman / systemd-analyze / networkctl on PATH.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 R=${ZRADIO_INSTALL_ROOT:-}
@@ -113,7 +115,7 @@ put() { # put <source> <dest under $R> <mode>: installed only when it differs
 pkg() { # pkg <name> [stop: the service the package starts]
   if installed "$1"; then ok "$1 $(dpkg-query -W -f '${Version}' "$1" 2>/dev/null) is installed"; return 0; fi
   if [ $RUN = 0 ]; then would "apt-get install -y $1"; return 0; fi
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$1" >/dev/null 2>&1 && done_ "$1 $(dpkg-query -W -f '${Version}' "$1" 2>/dev/null) installed" || { bad "apt-get install $1 failed"; return 1; }
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -q "$1" >/dev/null 2>&1 && done_ "$1 $(dpkg-query -W -f '${Version}' "$1" 2>/dev/null) installed" || { bad "apt-get install $1 failed"; return 1; }
   if [ -n "${2:-}" ]; then systemctl disable --now "$2" >/dev/null 2>&1; active "$2" && bad "$2 was started by its package and did not stop" || ok "$2 is stopped and not enabled (its package starts it; only the pair may)"; fi
 }
 SBIN="zradio-serve zradio-notify zradio-sync zradio-switch zradio-change-watch zradio-render zradio-detect zradio-apply zradio-gate"
@@ -124,7 +126,7 @@ echo "== 0. checks ($([ $RUN = 1 ] && echo RUN || echo REPORT) mode) =="
 [ "$(id -u)" = 0 ] && ok "root" || bad "not root"
 miss=""
 for f in $SBIN; do [ -f "$HERE/sbin/$f" ] || miss="$miss sbin/$f"; done
-for f in $LIBF zradio-usb-ids.py usb-annotations.json zradio-kit-stamp.sh zigpy-constraints.txt; do [ -f "$HERE/lib/$f" ] || miss="$miss lib/$f"; done
+for f in $LIBF zradio-usb-ids.py usb-annotations.json zradio-kit-stamp.sh zigpy-constraints.txt needrestart-zradio.conf; do [ -f "$HERE/lib/$f" ] || miss="$miss lib/$f"; done
 for f in $UNITS; do [ -f "$HERE/units/$f" ] || miss="$miss units/$f"; done
 [ -z "$miss" ] && ok "the kit's files are all here ($HERE)" || bad "missing in $HERE:$miss"
 TIMER_HELD=0        # 1 while this run holds zradio-sync.timer stopped (step 5); timer_release starts it again
@@ -215,8 +217,10 @@ if [ -f "$R/etc/zradio/zui/settings.json" ]; then ok "/etc/zradio/zui/settings.j
 elif [ $RUN = 1 ]; then mkdir -p "$R/etc/zradio/zui" && install -m 644 "$HERE/lib/zui-settings.json" "$R/etc/zradio/zui/settings.json" && done_ "/etc/zradio/zui/settings.json (the store of the container that writes a copied Z-Wave network)"
 else would "install /etc/zradio/zui/settings.json"; fi
 if [ $RUN = 1 ]; then mkdir -p "$R/var/lib/zradio" "$R/etc/zradio/.secrets" && chmod 700 "$R/etc/zradio/.secrets"; fi
+# Ubuntu's needrestart restarts services by itself after a package upgrade: not the pair's (the file says why)
+[ ! -d "$R/etc/needrestart" ] || put "$HERE/lib/needrestart-zradio.conf" /etc/needrestart/conf.d/zradio.conf 644
 
-echo "== 2. keepalived and ser2net (Debian's packages) =="
+echo "== 2. keepalived and ser2net =="
 pkg keepalived keepalived || exit 1
 pkg ser2net ser2net || exit 1
 
@@ -302,7 +306,7 @@ else
     fi
     # an image of the same name from an earlier pin: 400 MB of a small disk that nothing uses any more. Only once the
     # pinned one is here; one that a running container still uses stays (podman refuses to remove it).
-    # (By image id: an image pulled by its digest has no tag in podman's list. [V podman 5.4.2, Debian 13])
+    # (By image id: an image pulled by its digest has no tag in podman's list. [V podman 5.4.2])
     if [ $RUN = 1 ] && podman image exists "$ZUI_IMAGE" 2>/dev/null; then
       keep=$(podman image inspect --format '{{.Id}}' "$ZUI_IMAGE" 2>/dev/null); repo=${ZUI_IMAGE%%@*}; repo=${repo%:*}
       while read -r id old; do
@@ -388,12 +392,56 @@ echo "== 6. the units =="
 for u in $UNITS; do put "$HERE/units/$u" "/etc/systemd/system/$u" 644; done
 printf '# zradio (install.sh): silent sticks first; a keepalived that dies comes back by itself; a keepalived that stops\n# (systemctl stop, a crash, the shutdown) stops this VM serving — its own notify at a stop is not reliable.\n[Unit]\nAfter=zradio-quiet.service\n[Service]\nRestart=always\nRestartSec=2\nExecStopPost=/usr/local/sbin/zradio-notify INSTANCE RADIO STOP 0\n' > "$TMP/dropin"
 put "$TMP/dropin" /etc/systemd/system/keepalived.service.d/10-zradio.conf 644
+# The floating address is keepalived's own, and systemd-networkd removes every address it did not set itself when it is
+# restarted or told to reconfigure the interface. keepalived then gives the role away at once (a priority-0 advert)
+# and the radios move to the other VM: a failover behind the pair's back [V 2026-12-20, systemd-networkd 259.9 with
+# keepalived 2.3.4: "Netlink reflector reports IP … removed", "Entering BACKUP STATE", "sent 0 priority"]. Ubuntu
+# restarts systemd-networkd at every upgrade of its systemd package (the package's postinst: try-restart), and its
+# unattended-upgrades does that by itself. KeepConfiguration=static for the pair's interface makes networkd leave
+# such an address where it is [V the same two programs: a restart, networkctl reconfigure, networkctl reload].
+# So: a drop-in beside the interface's own .network file (netplan writes that one into /run; a drop-in for it may sit
+# in /etc), and `networkctl reload`, which reads the drop-in and keeps the address while it does [V], so it is safe on
+# the VM that serves. Only where systemd-networkd configures that interface; and nothing is written where the
+# interface's own file keeps addresses already (netplan's "critical: true").
+keep_address() {
+  local dev said nf dropin eff
+  dev=$(sed -n 's/^[[:space:]]*interface[[:space:]][[:space:]]*\([^[:space:]]*\).*/\1/p' "$TMP/keepalived.conf" 2>/dev/null | head -1)
+  [ -n "$dev" ] || return 0      # no keepalived.conf was rendered: step 5 said so
+  command -v networkctl >/dev/null 2>&1 || { ok "no systemd-networkd on this machine (no networkctl): nothing to set for the floating address on $dev"; return 0; }
+  said=$(networkctl cat "@$dev" 2>&1); nf=$(printf '%s\n' "$said" | sed -n '1s|^# \(/.*\.network\)$|\1|p')
+  [ -n "$nf" ] || { ok "systemd-networkd does not configure $dev here ($(printf '%s\n' "$said" | head -1 | cut -c1-100)): nothing to set for the floating address"; return 0; }
+  dropin="/etc/systemd/network/${nf##*/}.d/zradio-keep.conf"
+  keeps() { eff=$(networkctl cat "@$dev" 2>/dev/null | sed -n 's/^KeepConfiguration=//p' | tail -1 | tr 'A-Z' 'a-z'); case "$eff" in static|yes|true|1|on) return 0;; esac; return 1; }
+  if [ ! -f "$R$dropin" ] && keeps; then ok "$dev keeps its addresses when systemd-networkd restarts already (KeepConfiguration=$eff in $nf): no drop-in of the kit's"; return 0; fi
+  printf '%s\n' '# zradio (install.sh): the floating address on this interface is keepalived'"'"'s. Without this line systemd-networkd' \
+    '# removes it at its next restart or reconfigure (an upgrade of the systemd package restarts it), keepalived gives the' \
+    '# role away and the radios move to the other VM. With it networkd leaves addresses it did not set where they are.' \
+    '[Network]' 'KeepConfiguration=static' > "$TMP/keep"
+  put "$TMP/keep" "$dropin" 644
+  [ $RUN = 1 ] || return 0
+  if ! keeps; then      # written just now, or there and never read: networkd reads it now, and keeps the address while it does
+    networkctl reload >/dev/null 2>&1 && keeps \
+      || { bad "$dropin is in place but systemd-networkd does not show it in force for $dev (networkctl reload; networkctl cat @$dev): until it does, a restart of systemd-networkd on the VM that serves takes the floating address away and hands the radios to the other VM"; return 0; }
+    done_ "systemd-networkd read $dropin (networkctl reload): the address stayed where it was"
+  fi
+  ok "the floating address stays on $dev when systemd-networkd restarts or reconfigures it (KeepConfiguration=$eff in force)"
+}
+keep_address
 # A VM that hangs or panics comes back by itself (the kit uses no Proxmox HA): systemd feeds the VM's virtual watchdog
 # (the node's install.sh gives the VM one, set to reset it), and the kernel reboots after a panic. On a machine without
 # a watchdog device only the panic part applies.
 WATCHDOG_S=30            # seconds without systemd feeding the watchdog before the VM is reset
 PANIC_REBOOT_S=10        # seconds from a kernel panic to the reboot
 WDOG=${ZRADIO_INSTALL_WATCHDOG:-/dev/watchdog}
+# The driver of the VM's virtual watchdog (qm create --watchdog model=i6300esb). Ubuntu's kernel package blacklists
+# every watchdog driver, and systemd's modules-load.d obeys the blacklist ("deny-listed") [V Ubuntu 26.04, systemd
+# 259]; modprobe by the module's name does not. So udev asks for the driver when it sees the device, at every boot,
+# and this run asks once now. On a machine without the device the driver finds nothing to do.
+WDOG_MODULE=i6300esb; WDOG_PCI='ATTR{vendor}=="0x8086", ATTR{device}=="0x25ab"'
+printf '%s\n' '# zradio (install.sh): the driver of this VM'"'"'s virtual watchdog. Ubuntu loads no watchdog driver by itself' \
+  "ACTION==\"add\", SUBSYSTEM==\"pci\", $WDOG_PCI, RUN+=\"/sbin/modprobe $WDOG_MODULE\"" > "$TMP/wdogrule"
+put "$TMP/wdogrule" /etc/udev/rules.d/99-zradio-watchdog.rules 644
+if [ $RUN = 1 ] && [ ! -e "$WDOG" ] && modprobe "$WDOG_MODULE" 2>/dev/null; then [ -n "$R" ] || udevadm settle --timeout=5 >/dev/null 2>&1; fi
 printf '# zradio (install.sh): a kernel panic reboots this VM\nkernel.panic = %s\n' "$PANIC_REBOOT_S" > "$TMP/panic"
 put "$TMP/panic" /etc/sysctl.d/90-zradio.conf 644
 if [ -e "$WDOG" ]; then
@@ -416,7 +464,7 @@ else ok "no cloud-init on this VM: its SSH host keys change only when someone ch
 printf '%s\n' '# zradio (install.sh): a USB serial port that appears is a radio stick coming back: zradio-serve hush looks at it at once' \
   'ACTION=="add", SUBSYSTEM=="tty", KERNEL=="ttyUSB*|ttyACM*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="zradio-hush.service"' > "$TMP/hushrule"
 put "$TMP/hushrule" /etc/udev/rules.d/99-zradio-hush.rules 644
-if [ $RUN = 1 ] && [ -z "$R" ] && [[ " $CHANGED " == *" /etc/udev/rules.d/99-zradio-hush.rules "* ]]; then udevadm control --reload >/dev/null 2>&1 || warn "udevadm control --reload failed: the new rule is read at the next boot"; fi
+if [ $RUN = 1 ] && [ -z "$R" ] && [[ " $CHANGED " == *" /etc/udev/rules.d/99-zradio-"* ]]; then udevadm control --reload >/dev/null 2>&1 || warn "udevadm control --reload failed: the new rule is read at the next boot"; fi
 if [ $RUN = 1 ]; then
   systemctl daemon-reload && systemctl enable zradio.target zradio-quiet.service keepalived.service zradio-sync.timer zradio-sync-tick.timer zradio-state.timer zradio-change-watch.service zradio-gate.service >/dev/null 2>&1 \
     && done_ "enabled: zradio-quiet (silent sticks at boot), keepalived, the nightly sync ($SYNC_AT${SYNC_TZ:+ $SYNC_TZ}), the 15-min tick, the state line, the device-change watcher, the election's gate (ELECTION=$ELECTION) — nothing started" \

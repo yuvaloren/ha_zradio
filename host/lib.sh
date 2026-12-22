@@ -338,13 +338,14 @@ run_guest_installer() { # run_guest_installer <node> <vmid> <name> <command>: th
   done
 }
 vm_kit() { # vm_kit <node> <vmid>: "VERSION=…", "CONTENT=…" of the kit installed in the VM (none: a kit from before
-  # versions were kept), and SERVING=yes|no (it holds the floating address now)
+  # versions were kept), SERVING=yes|no (it holds the floating address now), and OS (the VM's base: ubuntu, debian)
   # shellcheck disable=SC2016  # the script runs in the VM
   # and where Home Assistant connects: HA_VIP, HA_ZWAVE_PORT, HA_ZIGBEE_PORT (empty: the usual one), HA_ZWAVE, HA_ZIGBEE (none: no such stick)
   gx "$1" "$2" 20 'cat /usr/local/lib/zradio/kit-version 2>/dev/null; v=$(sed -n "s/^VIP=//p" /etc/zradio/zradio.conf 2>/dev/null | tail -1)
     if [ -n "$v" ] && ip -o -4 addr show 2>/dev/null | grep -q " inet ${v%/*}/"; then echo SERVING=yes; else echo SERVING=no; fi
     echo "HA_VIP=${v%/*}"; for k in ZWAVE_PORT ZIGBEE_PORT; do echo "HA_$k=$(sed -n "s/^$k=//p" /etc/zradio/zradio.conf 2>/dev/null | tail -1)"; done
-    for k in ZWAVE ZIGBEE; do echo "HA_$k=$(sed -n "s/^$k=//p" /etc/zradio/radios.conf 2>/dev/null | tail -1)"; done'
+    for k in ZWAVE ZIGBEE; do echo "HA_$k=$(sed -n "s/^$k=//p" /etc/zradio/radios.conf 2>/dev/null | tail -1)"; done
+    echo "OS=$(sed -n "s/^ID=//p" /etc/os-release 2>/dev/null | tr -d "\"" | head -1)"'
 }
 GET_LINE='bash -c "$(curl -fsSL https://raw.githubusercontent.com/yuvaloren/ha_zradio/main/get.sh)" _'      # the kit's one install line
 ha_lines() { # ha_lines <floating address> <Z-Wave port> <Zigbee port> <Z-Wave stick: 1|0> <Zigbee stick: 1|0>: where Home

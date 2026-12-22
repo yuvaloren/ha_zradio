@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # tests/fake-guest.sh — a fake radio VM for guest/install.sh: every path it writes is under <dir>/root
-# (ZRADIO_INSTALL_ROOT); systemctl, apt-get, dpkg-query, keepalived, podman, id and ip are fakes in <dir>/bin
+# (ZRADIO_INSTALL_ROOT); systemctl, apt-get, dpkg-query, keepalived, podman, networkctl, id and ip are fakes in <dir>/bin
 # (recorded in <dir>/calls); zradio-detect is a fake that writes the radios.conf / radios.json a detection would.
 # Used by t-install.sh (the installer alone) and t-e2e.sh (the installer run from the node, through the guest agent).
 vm() { # vm <dir> [radios: both|zwave-only|served|blank] [ser2net active: 0|1]
@@ -15,7 +15,24 @@ vm() { # vm <dir> [radios: both|zwave-only|served|blank] [ser2net active: 0|1]
   # (a stop of the nightly timer: the timer's file as it is at that moment is kept as <dir>/timer-at-stop; <dir>/stop-fail: it fails)
   fake "$d/bin" systemctl "$rec; case \"\$1\" in is-active) u=\${*: -1}; [ \"\$(cat '$d/'\$u 2>/dev/null)\" = 1 ];; disable) case \" \$* \" in *' --now '*) echo 0 > '$d/'\${*: -1};; esac;; stop) [ ! -f '$d/stop-fail' ] || exit 1; [ \"\$2\" != zradio-sync.timer ] || cp '$d/root/etc/systemd/system/zradio-sync.timer' '$d/timer-at-stop';; *) exit 0;; esac"
   fake "$d/bin" dpkg-query "grep -qx \"\${*: -1}\" '$d/pkgs' && { case \"\$*\" in *Status*) printf 'install ok installed';; *) printf '1.2.3-1';; esac; exit 0; }; exit 1"
+  fake "$d/bin" modprobe "$rec; [ ! -f '$d/modprobe-fail' ]"
   fake "$d/bin" apt-get "$rec; [ -f '$d/apt-fail' ] && exit 100; echo \"\${*: -1}\" >> '$d/pkgs'; case \"\${*: -1}\" in keepalived|ser2net) echo 1 > '$d/'\${*: -1};; esac; exit 0"
+  # systemd-networkd as on the kit's Ubuntu VM [V networkctl 259.9, 2026-12-21: its words, its exit codes, the shape of `cat`]:
+  # `networkctl cat @IF` prints the interface's .network file as networkd has it LOADED: "# <path>", the file (<dir>/net-file),
+  # then each drop-in it loaded ("", "# <path>", the text). A drop-in written since is not shown until `networkctl reload`
+  # (recorded; <dir>/reload-fail: it fails as without a system bus). No <dir>/networkd: networkd does not run.
+  # <dir>/net-unmanaged: no .network file matches the interface.
+  echo on > "$d/networkd"; printf '[Match]\nName=eth1\n\n[Network]\nLinkLocalAddressing=ipv6\nAddress=10.20.30.6/24\n' > "$d/net-file"
+  fake "$d/bin" networkctl "$rec; d='$d'
+case \"\$1\" in
+cat) ifc=\${2#@}
+  [ -f \"\$d/networkd\" ] || { echo 'Cannot get network/netdev file for link if systemd-networkd is not running.' >&2; exit 1; }
+  [ ! -f \"\$d/net-unmanaged\" ] || { echo \"Link '\$ifc' has no associated network file.\" >&2; exit 1; }
+  echo \"# /run/systemd/network/10-netplan-\$ifc.network\"; cat \"\$d/net-file\"
+  for f in \"\$d/net-loaded\"/*.conf; do [ -f \"\$f\" ] || continue; echo; echo \"# /etc/systemd/network/10-netplan-\$ifc.network.d/\${f##*/}\"; cat \"\$f\"; done;;
+reload) [ ! -f \"\$d/reload-fail\" ] || { echo 'Failed to connect to system bus: No such file or directory' >&2; exit 1; }
+  rm -rf \"\$d/net-loaded\"; mkdir -p \"\$d/net-loaded\"; cp \"\$d\"/root/etc/systemd/network/*.network.d/*.conf \"\$d/net-loaded/\" 2>/dev/null; exit 0;;
+esac"
   fake "$d/bin" keepalived "$rec; [ -f '$d/kt-fail' ] && { echo 'Unknown keyword'; exit 1; }; [ -f '$d/kt-warn' ] && echo \"(x: Line 31) Unknown keyword 'check_unicast_srcx'\"; exit 0"
   fake "$d/bin" podman "$rec; case \"\$1 \$2\" in 'image exists') [ -f '$d/have-image' ];; 'pull -q') : > '$d/have-image';; 'images --noheading') cat '$d/images' 2>/dev/null;; 'image inspect') echo 714decaa608057df637641ce2da9e6325654639ae67ca606fc35113c45957a66;; 'run --rm') [ ! -f '$d/start-fail' ] || { echo 'Error: crun: exec container process: Operation not permitted' >&2; exit 126; }; echo v24.22.1;; rmi\ *) [ ! -f '$d/rmi-fail' ];; esac"
   cat > "$d/detect" <<SH

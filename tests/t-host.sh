@@ -34,10 +34,10 @@ node "$T/c"; zvm "$T/c" "${BASE[@]}" --run
 check "exit 0" eq "$RC" 0
 check "the calls, in order: VM, disk, then the start; no USB mapping is made or changed, nothing of Proxmox HA" bash -c '
   n() { grep -n -m1 -- "$1" "$2/calls" | cut -d: -f1; }
-  a=0; ! grep -q "^pvesh \(create\|set\) /cluster/mapping" "$1/calls" || exit 1; b=$(n "^qm create 109 " "$1"); c=$(n "^qm set 109 --scsi0 local-zfs:0,import-from=.*debian-13-generic-amd64.qcow2,discard=on" "$1"); d=$(n "^qm disk resize 109 scsi0 8G" "$1")
+  a=0; ! grep -q "^pvesh \(create\|set\) /cluster/mapping" "$1/calls" || exit 1; b=$(n "^qm create 109 " "$1"); c=$(n "^qm set 109 --scsi0 local-zfs:0,import-from=.*resolute-server-cloudimg-amd64.img,discard=on" "$1"); d=$(n "^qm disk resize 109 scsi0 8G" "$1")
   g=$(n "^qm start 109" "$1")
   [ -n "$a" ] && [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ] && [ "$c" -lt "$d" ] && [ "$d" -lt "$g" ] && ! grep -q "^ha-manager" "$1/calls"' _ "$T/c"
-check "the image in the cache is used: no image downloaded" bash -c '! grep -q "^wget .*qcow2" "$1/calls"' _ "$T/c"
+check "the image in the cache is used: no image downloaded" bash -c '! grep -q "^wget .*/resolute-server-cloudimg-amd64.img " "$1/calls"' _ "$T/c"
 Y="$T/c/store/snippets/zr2-zradio.yaml"
 check "the cloud-init file parses; root over keys only; the agent package; the hostname" python3 -c '
 import sys, yaml
@@ -326,47 +326,74 @@ for bad in "--name Zr2" "--self 10.20.30.6" "--peer 10.20.30.6" "--vip 10.20.30.
   check "refused before anything: $bad" bash -c '[ "$2" = 2 ] && grep -q "^die: " "$1/out" && [ ! -s "$1/calls" ]' _ "$T/a" "$RC"
 done
 
-echo "-- the image: Debian's current one, and whole in the cache before it is used"
-IMG=debian-13-generic-amd64.qcow2
+echo "-- the image: Ubuntu's current one by a list Ubuntu signed, and whole in the cache before it is used"
+IMG=resolute-server-cloudimg-amd64.img
 node "$T/i"; find "$T/i/cache" -type f -delete; zvm "$T/i" "${BASE[@]}" --run
-check "no image in the cache: downloaded, checked against SHA512SUMS, kept — the image and its checksum, nothing else" bash -c '[ "$2" = 0 ] && [ "$(cat "$1/cache/$3")" = image-from-the-web ] && [ "$(cat "$1/cache/$3.sha512")" = "$(sha512sum < "$1/cache/$3" | cut -d" " -f1)" ] && [ "$(ls "$1/cache" | tr "\n" " ")" = "$3 $3.sha512 " ] && grep -q "^wget -q -T 20 -t 2 https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS" "$1/calls"' _ "$T/i" "$RC" "$IMG"
+check "no image in the cache: downloaded, checked against the signed SHA256SUMS, kept — the image and its checksum, nothing else" bash -c '[ "$2" = 0 ] && [ "$(cat "$1/cache/$3")" = image-from-the-web ] && [ "$(cat "$1/cache/$3.sha256")" = "$(sha256sum < "$1/cache/$3" | cut -d" " -f1)" ] && [ "$(ls "$1/cache" | tr "\n" " ")" = "$3 $3.sha256 " ] && grep -q "^wget -q -T 20 -t 2 https://cloud-images.ubuntu.com/resolute/current/SHA256SUMS" "$1/calls"' _ "$T/i" "$RC" "$IMG"
 node "$T/i2"; find "$T/i2/cache" -type f -delete; echo 0000 > "$T/i2/sum"; zvm "$T/i2" "${BASE[@]}" --run
-check "the checksum does not match: no image kept, no VM made" bash -c '[ "$2" = 1 ] && grep -q "sha512 mismatch" "$1/out" && [ -z "$(ls "$1/cache")" ] && ! grep -q "^qm create" "$1/calls"' _ "$T/i2" "$RC"
+check "the checksum does not match: no image kept, no VM made" bash -c '[ "$2" = 1 ] && grep -q "sha256 mismatch" "$1/out" && [ -z "$(ls "$1/cache")" ] && ! grep -q "^qm create" "$1/calls"' _ "$T/i2" "$RC"
 node "$T/i3"; echo "bit rot" >> "$T/i3/cache/$IMG"; zvm "$T/i3" "${BASE[@]}"
-check "a cached image that is not the file its checksum was stored for (damaged): said in the report, with the download it would take; nothing downloaded yet" bash -c '[ "$2" = 0 ] && grep -q "NOTE  the cached image .*/cache/$3 is not the file its checksum was stored for" "$1/out" && grep -q "WOULD download https://cloud.debian.org/images/cloud/trixie/latest/$3" "$1/out" && ! grep -q "OK    image cached" "$1/out" && [ ! -s "$1/calls" ]' _ "$T/i3" "$RC" "$IMG"
+check "a cached image that is not the file its checksum was stored for (damaged): said in the report, with the download it would take; nothing downloaded yet" bash -c '[ "$2" = 0 ] && grep -q "NOTE  the cached image .*/cache/$3 is not the file its checksum was stored for" "$1/out" && grep -q "WOULD download https://cloud-images.ubuntu.com/resolute/current/$3" "$1/out" && ! grep -q "OK    image cached" "$1/out" && [ ! -s "$1/calls" ]' _ "$T/i3" "$RC" "$IMG"
 zvm "$T/i3" "${BASE[@]}" --run
 check "…--run: it is not used: downloaded again, and the VM is built" bash -c '[ "$2" = 0 ] && [ "$(cat "$1/cache/$3")" = image-from-the-web ] && grep -q "^wget -q .*/$3 " "$1/calls" && grep -q "^qm set 109 --scsi0 .*import-from=.*/cache/$3," "$1/calls"' _ "$T/i3" "$RC" "$IMG"
 node "$T/i4"; zvm "$T/i4" "${BASE[@]}"
-check "a cached image that is whole: said in the report, and that Debian's list would be asked whether it is still the current one" bash -c '[ "$2" = 0 ] && grep -q "OK    image cached, and whole by its stored checksum: .*/cache/$3 (3ca88d8294d42633…)" "$1/out" && grep -q "WOULD ask https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS whether that is still Debian.s image" "$1/out" && [ ! -s "$1/calls" ]' _ "$T/i4" "$RC" "$IMG"
+check "a cached image that is whole: said in the report, and that Ubuntu's list would be asked whether it is still the current one" bash -c '[ "$2" = 0 ] && grep -q "OK    image cached, and whole by its stored checksum: .*/cache/$3 (420693dc05afde95…)" "$1/out" && grep -q "WOULD ask https://cloud-images.ubuntu.com/resolute/current/SHA256SUMS, which Ubuntu signs, whether that is still Ubuntu.s image" "$1/out" && [ ! -s "$1/calls" ]' _ "$T/i4" "$RC" "$IMG"
 zvm "$T/i4" "${BASE[@]}" --run
-check "…--run, and it is the one in Debian's list: the list is all that is fetched, and nothing is left beside the image" bash -c '[ "$2" = 0 ] && [ "$(grep -c "^wget" "$1/calls")" = 1 ] && grep -q "^wget -q .*/SHA512SUMS " "$1/calls" && grep -q "OK    image cached, whole, and still the one at https://cloud.debian.org" "$1/out" && [ "$(ls "$1/cache" | tr "\n" " ")" = "$3 $3.sha512 " ]' _ "$T/i4" "$RC" "$IMG"
-node "$T/i5"; echo "debian's next image" > "$T/i5/web"; zvm "$T/i5" "${BASE[@]}" --run
-check "Debian has another image by now (it replaces the one under latest): downloaded, checked, and the cache holds that one and its checksum" bash -c '[ "$2" = 0 ] && [ "$(cat "$1/cache/$3")" = "debian'"'"'s next image" ] && [ "$(cat "$1/cache/$3.sha512")" = "$(sha512sum < "$1/web" | cut -d" " -f1)" ] && grep -q "DONE  image $3, sha512 " "$1/out" && [ "$(ls "$1/cache" | tr "\n" " ")" = "$3 $3.sha512 " ]' _ "$T/i5" "$RC" "$IMG"
+check "…--run, and it is the one in Ubuntu's list: the list and its signature are all that is fetched, and nothing is left beside the image" bash -c '[ "$2" = 0 ] && [ "$(grep -c "^wget" "$1/calls")" = 2 ] && grep -q "^wget -q .*/SHA256SUMS " "$1/calls" && grep -q "^wget -q .*/SHA256SUMS.gpg " "$1/calls" && grep -q "OK    image cached, whole, and still the one at https://cloud-images.ubuntu.com" "$1/out" && [ "$(ls "$1/cache" | tr "\n" " ")" = "$3 $3.sha256 " ]' _ "$T/i4" "$RC" "$IMG"
+node "$T/i5"; echo "ubuntu's next image" > "$T/i5/web"; zvm "$T/i5" "${BASE[@]}" --run
+check "Ubuntu has another image by now (it replaces the one under current): downloaded, checked, and the cache holds that one and its checksum" bash -c '[ "$2" = 0 ] && [ "$(cat "$1/cache/$3")" = "ubuntu'"'"'s next image" ] && [ "$(cat "$1/cache/$3.sha256")" = "$(sha256sum < "$1/web" | cut -d" " -f1)" ] && grep -q "DONE  image $3, sha256 " "$1/out" && [ "$(ls "$1/cache" | tr "\n" " ")" = "$3 $3.sha256 " ]' _ "$T/i5" "$RC" "$IMG"
 node "$T/i6"; : > "$T/i6/list-fail"; zvm "$T/i6" "${BASE[@]}" --run
-check "Debian's list cannot be read and the cached image is whole: said, the cached one is used, the VM built; nothing left beside it" bash -c '[ "$2" = 0 ] && grep -q "NOTE  https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS could not be read.*The cached one is used" "$1/out" && grep -q "^qm create" "$1/calls" && [ "$(ls "$1/cache" | tr "\n" " ")" = "$3 $3.sha512 " ]' _ "$T/i6" "$RC" "$IMG"
+check "Ubuntu's list cannot be read and the cached image is whole: said, the cached one is used, the VM built; nothing left beside it" bash -c '[ "$2" = 0 ] && grep -q "NOTE  https://cloud-images.ubuntu.com/resolute/current/SHA256SUMS could not be read.*The cached one is used" "$1/out" && grep -q "^qm create" "$1/calls" && [ "$(ls "$1/cache" | tr "\n" " ")" = "$3 $3.sha256 " ]' _ "$T/i6" "$RC" "$IMG"
 node "$T/i7"; find "$T/i7/cache" -type f -delete; : > "$T/i7/image-fail"; zvm "$T/i7" "${BASE[@]}" --run
-check "the download breaks off halfway and nothing is cached: FAIL, exit 1, neither the partial image nor the list is left in the cache, no VM" bash -c '[ "$2" = 1 ] && grep -q "FAIL  the download of https://cloud.debian.org/images/cloud/trixie/latest/$3 failed" "$1/out" && [ -z "$(ls "$1/cache")" ] && ! grep -q "^qm create" "$1/calls"' _ "$T/i7" "$RC" "$IMG"
-node "$T/i8"; echo "debian's next image" > "$T/i8/web"; : > "$T/i8/image-fail"; zvm "$T/i8" "${BASE[@]}" --run
-check "…a newer image that breaks off, with a whole one cached: said, the cached one is used and is still there, no partial file" bash -c '[ "$2" = 0 ] && grep -q "NOTE  the newer image at https://cloud.debian.org/images/cloud/trixie/latest did not arrive whole.*The cached one is used" "$1/out" && [ "$(cat "$1/cache/$3")" = image-from-the-web ] && [ "$(ls "$1/cache" | tr "\n" " ")" = "$3 $3.sha512 " ] && grep -q "^qm create" "$1/calls"' _ "$T/i8" "$RC" "$IMG"
-node "$T/i9"; zvm "$T/i9" "${BASE[@]}" --image-dir http://mirror.example/debian/
-check "--image-dir with plain http: taken, and said what is not protected then" bash -c '[ "$2" = 0 ] && grep -q "NOTE  --image-dir http://mirror.example/debian is plain http: nothing protects the image or its checksum list on the way" "$1/out"' _ "$T/i9" "$RC"
-zvm "$T/i9" "${BASE[@]}" --image-dir 'http://[fd00::1]/debian'
+check "the download breaks off halfway and nothing is cached: FAIL, exit 1, neither the partial image nor the list is left in the cache, no VM" bash -c '[ "$2" = 1 ] && grep -q "FAIL  the download of https://cloud-images.ubuntu.com/resolute/current/$3 failed" "$1/out" && [ -z "$(ls "$1/cache")" ] && ! grep -q "^qm create" "$1/calls"' _ "$T/i7" "$RC" "$IMG"
+node "$T/i8"; echo "ubuntu's next image" > "$T/i8/web"; : > "$T/i8/image-fail"; zvm "$T/i8" "${BASE[@]}" --run
+check "…a newer image that breaks off, with a whole one cached: said, the cached one is used and is still there, no partial file" bash -c '[ "$2" = 0 ] && grep -q "NOTE  the newer image at https://cloud-images.ubuntu.com/resolute/current did not arrive whole.*The cached one is used" "$1/out" && [ "$(cat "$1/cache/$3")" = image-from-the-web ] && [ "$(ls "$1/cache" | tr "\n" " ")" = "$3 $3.sha256 " ] && grep -q "^qm create" "$1/calls"' _ "$T/i8" "$RC" "$IMG"
+node "$T/i9"; zvm "$T/i9" "${BASE[@]}" --image-dir http://mirror.example/ubuntu/
+check "--image-dir with plain http: taken, without a note (the signature on the list vouches for both files, whatever they came over)" bash -c '[ "$2" = 0 ] && ! grep -q "plain http" "$1/out" && grep -q "WOULD ask http://mirror.example/ubuntu/SHA256SUMS, which Ubuntu signs" "$1/out"' _ "$T/i9" "$RC"
+zvm "$T/i9" "${BASE[@]}" --image-dir 'http://[fd00::1]/ubuntu'
 check "…a mirror by its IPv6 address: taken" bash -c '[ "$2" = 0 ] && ! grep -q "^die: --image-dir" "$1/out"' _ "$T/i9" "$RC"
-check "the downloads give up after two tries of 20 s each (Debian's server not reached must not hold a run with a good cached image for the better part of an hour)" bash -c 'grep -q "wget -q -T 20 -t 2 " "$1/host/new-vm.sh"' _ "$KIT"
-zvm "$T/i9" "${BASE[@]}" --image-dir ftp://mirror.example/debian --run
-check "…neither https, http nor a folder of this node (file:///…): refused before anything" bash -c '[ "$2" = 2 ] && grep -q "^die: --image-dir .ftp://mirror.example/debian." "$1/out" && [ ! -s "$1/calls" ]' _ "$T/i9" "$RC"
-mkdir "$T/i9/own"; echo "an image of my own" > "$T/i9/own/$IMG"; ( cd "$T/i9/own" && sha512sum "$IMG" > SHA512SUMS ); zvm "$T/i9" "${BASE[@]}" --image-dir "file://$T/i9/own" --run
-check "--image-dir file:///folder: the image and its list are copied from that folder of the node and checked the same; nothing is downloaded" bash -c '[ "$2" = 0 ] && [ "$(cat "$1/cache/$3")" = "an image of my own" ] && ! grep -q "^wget" "$1/calls" && grep -q "DONE  image $3, sha512 .* (from file://$1/own: the image there now, in place of the cached one)" "$1/out"' _ "$T/i9" "$RC" "$IMG"
+check "the downloads give up after two tries of 20 s each (a server that is not reached must not hold a run with a good cached image for the better part of an hour)" bash -c 'grep -q "wget -q -T 20 -t 2 " "$1/host/new-vm.sh"' _ "$KIT"
+zvm "$T/i9" "${BASE[@]}" --image-dir ftp://mirror.example/ubuntu --run
+check "…neither https, http nor a folder of this node (file:///…): refused before anything" bash -c '[ "$2" = 2 ] && grep -q "^die: --image-dir .ftp://mirror.example/ubuntu." "$1/out" && [ ! -s "$1/calls" ]' _ "$T/i9" "$RC"
+sign() { gpg --homedir "$FAKE_KEYHOME" --batch --yes --quiet --pinentry-mode loopback --passphrase '' -o "$1.gpg" --detach-sign "$1" 2>/dev/null; }      # as fake-node's web signs its list
+mkdir "$T/i9/own"; echo "a copy of the image" > "$T/i9/own/$IMG"; ( cd "$T/i9/own" && sha256sum -b "$IMG" > SHA256SUMS && sign SHA256SUMS ); zvm "$T/i9" "${BASE[@]}" --image-dir "file://$T/i9/own" --run
+check "--image-dir file:///folder: the image, its list and the list's signature are copied from that folder of the node and checked the same; nothing is downloaded" bash -c '[ "$2" = 0 ] && [ "$(cat "$1/cache/$3")" = "a copy of the image" ] && ! grep -q "^wget" "$1/calls" && grep -q "DONE  image $3, sha256 .* (from file://$1/own: the image there now, in place of the cached one)" "$1/out"' _ "$T/i9" "$RC" "$IMG"
 zvm "$T/i9" "${BASE[@]}" --name zr3 --self 10.20.30.7/24 --image-dir "file://$T/i9/nowhere"
 check "…a folder that is not there: FAIL in the checks" bash -c '[ "$2" = 1 ] && grep -q "FAIL  --image-dir file://$1/nowhere: no such folder on this node" "$1/out"' _ "$T/i9" "$RC"
-# a node without wget: every command of this machine but that one (GitHub's runner has a real wget; the tests' container has none)
-node "$T/i10"; rm "$T/i10/bin/wget"; python3 -c 'import os, sys
+rm "$T/i9/own/SHA256SUMS.gpg"; find "$T/i9/cache" -type f -delete; : > "$T/i9/calls"; zvm "$T/i9" "${BASE[@]}" --image-dir "file://$T/i9/own" --run
+check "…a folder with the image and a list but no signature (a list anyone could have written): FAIL, nothing cached, no VM" bash -c '[ "$2" = 1 ] && grep -q "FAIL  file://$1/own/SHA256SUMS does not carry Ubuntu.s signature" "$1/out" && [ -z "$(ls "$1/cache")" ] && ! grep -q "^qm create" "$1/calls"' _ "$T/i9" "$RC"
+
+echo "-- the image: the list is believed only with Ubuntu's signature"
+node "$T/g1"; find "$T/g1/cache" -type f -delete; : > "$T/g1/sig-bad"; zvm "$T/g1" "${BASE[@]}" --run
+check "the signature is of another list (the list was changed on the way) and nothing is cached: FAIL, the image is not even fetched, no VM" bash -c '[ "$2" = 1 ] && grep -q "FAIL  https://cloud-images.ubuntu.com/resolute/current/SHA256SUMS does not carry Ubuntu.s signature.*so it is not downloaded" "$1/out" && [ -z "$(ls "$1/cache")" ] && ! grep -q "^wget .*/$3 " "$1/calls" && ! grep -q "^qm create" "$1/calls"' _ "$T/g1" "$RC" "$IMG"
+node "$T/g2"; find "$T/g2/cache" -type f -delete; : > "$T/g2/sig-fail"; zvm "$T/g2" "${BASE[@]}" --run
+check "the signature cannot be read: the same FAIL" bash -c '[ "$2" = 1 ] && grep -q "FAIL  .*SHA256SUMS does not carry Ubuntu.s signature" "$1/out" && [ -z "$(ls "$1/cache")" ] && ! grep -q "^qm create" "$1/calls"' _ "$T/g2" "$RC"
+node "$T/g3"; : > "$T/g3/sig-bad"; echo "ubuntu's next image" > "$T/g3/web"; zvm "$T/g3" "${BASE[@]}" --run
+check "…with a whole image cached: said, the cached one is used (it was checked when it came), the image the unsigned list names is not fetched" bash -c '[ "$2" = 0 ] && grep -q "NOTE  .*SHA256SUMS does not carry Ubuntu.s signature.*The cached one is used" "$1/out" && [ "$(cat "$1/cache/$3")" = image-from-the-web ] && ! grep -q "^wget .*/$3 " "$1/calls" && grep -q "^qm create" "$1/calls" && [ "$(ls "$1/cache" | tr "\n" " ")" = "$3 $3.sha256 " ]' _ "$T/g3" "$RC" "$IMG"
+node "$T/g4"; find "$T/g4/cache" -type f -delete
+PATH="$T/g4/bin:$PATH" ZRADIO_VM_SYS="$T/g4/sys" ZRADIO_VM_NET="$T/g4/net" ZRADIO_VM_PVE="$T/g4/pve" ZRADIO_VM_CACHE="$T/g4/cache" ZRADIO_VM_WAIT=0 ZRADIO_VM_POLL=0 ZRADIO_VM_KEYS="$T/g4/keys" bash "$TOOL" "${BASE[@]}" --run > "$T/g4/out" 2>&1 < /dev/null; RC=$?
+check "a list signed with another key than the kit's (here: the tests' own, with the kit's key left in charge): FAIL" bash -c '[ "$2" = 1 ] && grep -q "FAIL  .*SHA256SUMS does not carry Ubuntu.s signature" "$1/out" && [ -z "$(ls "$1/cache")" ]' _ "$T/g4" "$RC"
+check "the key the kit carries is Ubuntu's cloud image key, D2EB 4462 6FDD C30B 513D 5BB7 1A5D 6C4C 7DB8 7C81, and only that one" bash -c '[ "$(gpg --show-keys --with-colons "$1/host/ubuntu-cloudimage-key.gpg" 2>/dev/null | awk -F: "\$1 == \"fpr\" { print \$10 }" | tr "\n" " ")" = "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81 " ]' _ "$KIT"
+# a node without wget, and one without gpgv: every command of this machine but that one (GitHub's runner has a real wget; the tests' container has none)
+without() { # without <dir> <command…>: a folder of links to every command on PATH but those
+  python3 -c 'import os, sys
 os.mkdir(sys.argv[1])
 for d in os.environ["PATH"].split(":"):
     for f in (os.listdir(d) if os.path.isdir(d) else []):
-        if f != "wget" and not os.path.lexists(sys.argv[1] + "/" + f): os.symlink(d + "/" + f, sys.argv[1] + "/" + f)' "$T/i10/rest"
-PATH="$T/i10/bin:$T/i10/rest" ZRADIO_VM_SYS="$T/i10/sys" ZRADIO_VM_NET="$T/i10/net" ZRADIO_VM_PVE="$T/i10/pve" ZRADIO_VM_CACHE="$T/i10/cache" ZRADIO_VM_WAIT=0 ZRADIO_VM_POLL=0 ZRADIO_VM_KEYS="$T/i10/keys" bash "$TOOL" "${BASE[@]}" --run > "$T/i10/out" 2>&1 < /dev/null; RC=$?
-check "no wget on the node: FAIL in the checks, before anything is changed (no USB mapping made for a VM that cannot be built)" bash -c '[ "$2" = 1 ] && grep -q "FAIL  no wget on this node: the Debian image and its checksum list are fetched with it" "$1/out" && grep -q "nothing was changed" "$1/out" && [ ! -s "$1/calls" ]' _ "$T/i10" "$RC"; [ "$FAIL" = 0 ] || tail -5 "$T/i10/out"
+        if f not in sys.argv[2:] and not os.path.lexists(sys.argv[1] + "/" + f): os.symlink(d + "/" + f, sys.argv[1] + "/" + f)' "$@"
+}
+bare() { local d=$1; shift; PATH="$d/bin:$d/rest" ZRADIO_VM_SYS="$d/sys" ZRADIO_VM_NET="$d/net" ZRADIO_VM_PVE="$d/pve" ZRADIO_VM_CACHE="$d/cache" ZRADIO_VM_IMAGE_KEY="$FAKE_KEYHOME/pub.gpg" ZRADIO_VM_WAIT=0 ZRADIO_VM_POLL=0 ZRADIO_VM_KEYS="$d/keys" bash "$TOOL" "$@" > "$d/out" 2>&1 < /dev/null; RC=$?; }
+node "$T/i11"; without "$T/i11/rest" gpgv sqv; bare "$T/i11" "${BASE[@]}" --run
+check "neither gpgv nor sqv on the node: FAIL in the checks, before anything is changed" bash -c '[ "$2" = 1 ] && grep -q "FAIL  neither gpgv nor sqv on this node: Ubuntu.s signature on the checksum list is checked with one of them" "$1/out" && grep -q "nothing was changed" "$1/out" && [ ! -s "$1/calls" ]' _ "$T/i11" "$RC"; [ "$FAIL" = 0 ] || tail -5 "$T/i11/out"
+# a node with sqv and no gpgv (Proxmox 9: read on both reference nodes, 2026-12-19). Run where this machine has sqv.
+if command -v sqv > /dev/null 2>&1; then
+  node "$T/i12"; find "$T/i12/cache" -type f -delete; without "$T/i12/rest" gpgv; bare "$T/i12" "${BASE[@]}" --run
+  check "sqv and no gpgv: the list's signature is checked with sqv, the image downloaded and the VM built" bash -c '[ "$2" = 0 ] && [ "$(cat "$1/cache/$3")" = image-from-the-web ] && grep -q "^qm create" "$1/calls"' _ "$T/i12" "$RC" "$IMG"
+  node "$T/i13"; find "$T/i13/cache" -type f -delete; : > "$T/i13/sig-bad"; without "$T/i13/rest" gpgv; bare "$T/i13" "${BASE[@]}" --run
+  check "…a signature of another list: sqv turns it down too" bash -c '[ "$2" = 1 ] && grep -q "does not carry Ubuntu.s signature" "$1/out" && [ -z "$(ls "$1/cache")" ]' _ "$T/i13" "$RC"
+else echo "  (no sqv on this machine: the two sqv checks are run by tests/docker.sh and the workflow, whose image has it)"; fi
+node "$T/i10"; rm "$T/i10/bin/wget"; without "$T/i10/rest" wget; bare "$T/i10" "${BASE[@]}" --run
+check "no wget on the node: FAIL in the checks, before anything is changed (no USB mapping made for a VM that cannot be built)" bash -c '[ "$2" = 1 ] && grep -q "FAIL  no wget on this node: the Ubuntu image and its checksum list are fetched with it" "$1/out" && grep -q "nothing was changed" "$1/out" && [ ! -s "$1/calls" ]' _ "$T/i10" "$RC"; [ "$FAIL" = 0 ] || tail -5 "$T/i10/out"
 
 echo "-- when a step fails"
 node "$T/f"; : > "$T/f/qm-fail"; zvm "$T/f" "${BASE[@]}" --run

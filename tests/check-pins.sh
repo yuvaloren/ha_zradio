@@ -10,8 +10,9 @@
 #                                                                                    a newer release of the image -> warning
 #   zigpy-cli (reads and writes a Zigbee stick)  guest/lib/zradio-common.sh          at PyPI: the pinned release gone or
 #                                                (ZIGPY_VERSION)                       yanked -> ERROR; a newer one -> warning
-#   Debian 13 (the radio VM, the third vote's    install.sh, vote/install.sh,        at endoflife.date: end of life, or
-#   image, the tests' own image)                 tests/Dockerfile                      within 60 days -> ERROR
+#   Ubuntu 26.04 (the radio VM's image)          install.sh                          at endoflife.date: end of life, or
+#   Debian 13 (the third vote's image, the       vote/install.sh, tests/Dockerfile     within 60 days -> ERROR
+#   tests' own image)
 #
 # A pin that is behind is a warning, not a failure: a newer Z-Wave JS UI or zigpy writes sticks, and is taken only
 # after a sync with it was seen on a pair. An end of life is a failure: nothing unsupported is shipped.
@@ -33,7 +34,7 @@ ZUI=$(sed -n 's/^ZR_ZUI_IMAGE=\([^ ]*\).*/\1/p' guest/lib/zradio-common.sh)     
 ZUI_NAME=${ZUI%%@*}; ZUI_TAG=${ZUI_NAME##*:}; ZUI_DIGEST=${ZUI#*@}; [ "$ZUI_DIGEST" != "$ZUI" ] || ZUI_DIGEST=""
 ZIGPY=$(sed -n 's/^ *ZIGPY_VERSION=\([0-9][0-9a-z.]*\)$/\1/p' guest/lib/zradio-common.sh | head -n 1)
 [ -n "$ZUI" ] && [ -n "$ZIGPY" ] || { err "could not read the pins from guest/lib/zradio-common.sh (ZR_ZUI_IMAGE, ZIGPY_VERSION)"; exit 1; }
-echo "the pins: $ZUI; zigpy-cli $ZIGPY; Debian 13"
+echo "the pins: $ZUI; zigpy-cli $ZIGPY; Ubuntu 26.04; Debian 13"
 
 # an end-of-life date of endoflife.date, judged: eol <product> <cycle> <what it is in the kit>
 eol() {
@@ -101,10 +102,13 @@ PY
 else echo "::warning::PyPI did not answer for zigpy-cli: not compared"; fi
 rm -f "$PYPI"
 
-# 4. Debian 13, in the three places that name it
-grep -q 'IMAGE_DIR=https://cloud.debian.org/images/cloud/trixie/' install.sh && grep -q '^BASE=debian:13-slim' vote/install.sh && grep -q '^FROM debian:13$' tests/Dockerfile \
-  || err "the kit's three Debian pins no longer all say Debian 13 (install.sh IMAGE_DIR, vote/install.sh BASE, tests/Dockerfile FROM): this check asks about 13 only"
-eol debian 13 "the radio VM's image, the third vote's image and the tests' image"
+# 4. Ubuntu 26.04 and Debian 13, in the places that name them
+grep -q '^IMAGE_DIR=https://cloud-images.ubuntu.com/resolute/' install.sh \
+  || err "install.sh's IMAGE_DIR no longer says Ubuntu 26.04 (resolute): this check asks about 26.04 only"
+eol ubuntu 26.04 "the radio VM's image"
+grep -q '^BASE=debian:13-slim' vote/install.sh && grep -q '^FROM debian:13$' tests/Dockerfile \
+  || err "the kit's two Debian pins no longer both say Debian 13 (vote/install.sh BASE, tests/Dockerfile FROM): this check asks about 13 only"
+eol debian 13 "the third vote's image and the tests' image"
 
 [ $ERRORS = 0 ] || { echo "== $ERRORS ERROR: a pin is, or is about to be, unsupported =="; exit 1; }
 echo "== the pins are supported =="
