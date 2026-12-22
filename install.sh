@@ -24,7 +24,7 @@
 #   --pair-bridge BR         a link of its own between the nodes for --self; the floating address is on it too
 #   --join NAME              the first radio VM, to pair with (found by itself when there is one);  --no-pair
 #   --start                  put the VM into the pair at the end        --run   do it
-#   more: --vrid --priority --pair-mac --usb-mapping --vmid --storage --snippets --memory --cores --disk --ssh-keys --conf KEY=VALUE
+#   more: --vrid --priority --vlan --mac --pair-mac --usb-mapping --vmid --storage --snippets --memory --cores --disk --ssh-keys --conf KEY=VALUE
 #         --no-usb --allow-no-radios --no-bluetooth --image-dir --stick-power HUB:PORT --no-stick-power --third-vote-port --third-vote-hostkey   (docs/DESIGN.md)
 #   --third-vote A.B.C.D     not a VM: a third vote for a cluster of two nodes, from a machine at that address, where
 #                            this same command went first (there it sets up the vote, and prints the line for here).
@@ -73,7 +73,7 @@ fi
 . "$HERE/host/lib.sh"
 
 # ----------------------------------------------------------------------------------------------------- the answers
-NAME="" ROLE="" SELF="" PEER="" VIP="" VRID="" PRIORITY="" BRIDGE="" PAIR_BRIDGE="" GATEWAY="" PAIR_MAC="" BT="" VMID="" STORAGE="" SNIP=local
+NAME="" ROLE="" SELF="" PEER="" VIP="" VRID="" PRIORITY="" BRIDGE="" VLAN="" MAC="" PAIR_BRIDGE="" GATEWAY="" PAIR_MAC="" BT="" VMID="" STORAGE="" SNIP=local
 MEMORY=2048 CORES=2 DISK=8G NOPOWER=0 KEYS=${ZRADIO_VM_KEYS:-/root/.ssh/authorized_keys} FIRST=0 START=0 NORADIOS=0 NOUSB=0
 IMAGE_DIR=https://cloud-images.ubuntu.com/resolute/current
 USBMAPS=() POWER=() EXTRA=() STICKS=0 JOIN="" PAIR=1 PASS=() UPDATE="" THIRD=0 VOTE="" VOTE_PORT=22 VOTE_HOSTKEY=""
@@ -96,7 +96,7 @@ while [ $# -gt 0 ]; do if [ "$1" = --answers ]; then
   else A+=("$1"); shift; fi; done
 set -- ${F[@]+"${F[@]}"} ${A[@]+"${A[@]}"}
 while [ $# -gt 0 ]; do
-  case "$1" in --name|--initial-role|--self|--peer|--vip|--vrid|--priority|--bridge|--pair-bridge|--gateway|--join|--update|--pair-mac|--vmid|--storage|--snippets|--memory|--cores|--disk|--stick-power|--third-vote|--third-vote-port|--third-vote-hostkey|--ssh-keys|--image-dir|--usb-mapping|--conf)
+  case "$1" in --name|--initial-role|--self|--peer|--vip|--vrid|--priority|--bridge|--pair-bridge|--gateway|--join|--update|--vlan|--mac|--pair-mac|--vmid|--storage|--snippets|--memory|--cores|--disk|--stick-power|--third-vote|--third-vote-port|--third-vote-hostkey|--ssh-keys|--image-dir|--usb-mapping|--conf)
     [ $# -ge 2 ] || die "$1 needs a value (./install.sh --help)";; esac
   case "$1" in
   -h|--help) sed -n '2,/^set -uo pipefail$/{/^set -uo pipefail$/!p}' "$0"; exit 0;;
@@ -104,7 +104,7 @@ while [ $# -gt 0 ]; do
   --allow-no-radios) NORADIOS=1; PASS+=("$1"); shift;; --no-usb) NOUSB=1; PASS+=("$1"); shift;;
   --name) NAME=$2; shift 2;; --initial-role) ROLE=$2; shift 2;; --self) SELF=$2; shift 2;; --peer) PEER=$2; shift 2;; --vip) VIP=$2; shift 2;; --vrid) VRID=$2; shift 2;;
   --priority) PRIORITY=$2; shift 2;; --bridge) BRIDGE=$2; shift 2;; --pair-bridge) PAIR_BRIDGE=$2; shift 2;; --gateway) GATEWAY=$2; shift 2;; --join) JOIN=$2; shift 2;; --update) UPDATE=$2; shift 2;;
-  --bluetooth) BT=yes; shift;; --no-bluetooth) BT=no; shift;;
+  --vlan) VLAN=$2; shift 2;; --mac) MAC=$2; PASS+=("$1" "$2"); shift 2;; --bluetooth) BT=yes; shift;; --no-bluetooth) BT=no; shift;;
   --pair-mac) PAIR_MAC=$2; PASS+=("$1" "$2"); shift 2;; --vmid) VMID=$2; PASS+=("$1" "$2"); shift 2;; --storage) STORAGE=$2; PASS+=("$1" "$2"); shift 2;; --snippets) SNIP=$2; PASS+=("$1" "$2"); shift 2;;
   --memory) MEMORY=$2; PASS+=("$1" "$2"); shift 2;; --cores) CORES=$2; PASS+=("$1" "$2"); shift 2;; --disk) DISK=$2; PASS+=("$1" "$2"); shift 2;; --stick-power) POWER+=("$2"); PASS+=("$1" "$2"); shift 2;; --no-stick-power) NOPOWER=1; PASS+=("$1"); shift;;
   --third-vote) THIRD=1; VOTE=$2; shift 2;; --third-vote-port) VOTE_PORT=$2; shift 2;; --third-vote-hostkey) VOTE_HOSTKEY=$2; shift 2;;

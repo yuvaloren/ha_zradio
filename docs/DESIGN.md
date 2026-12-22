@@ -397,7 +397,9 @@ not an answer: it belongs on the command line.
 | `--pair-bridge` | a separate link between the nodes for `--self`. The floating address goes on it too, so Home Assistant has to reach that link |
 | `--join NAME`, `--no-pair` | the first VM to pair with (found by its tag); or none |
 | `--start`, `--run` | start the VM in the pair; do it (report only without) |
-| `--vrid`, `--priority`, `--pair-mac` | keepalived's router id (50) and priority (110 for the primary, 100 for the standby); a fixed MAC |
+| `--vrid`, `--priority` | keepalived's router id (50) and priority (110 for the primary, 100 for the standby) |
+| `--vlan N`, `--mac MAC` | the VLAN of `--bridge` the VM is in (its `net0` gets `tag=N`; the pair's second VM is in the first one's), and `net0`'s MAC: a VM that replaces another keeps its DHCP address with it |
+| `--pair-mac MAC` | a fixed MAC for the interface the pair talks over (`net1` with `--pair-bridge`) |
 | `--bluetooth`, `--no-bluetooth` | give the VM this node's USB Bluetooth adapter, or do not ("Bluetooth"). Asked when there is one; without a terminal it is given |
 | `--usb-mapping ID` (repeatable) | use USB mappings you already have (five devices at most). Proxmox refuses a start of the VM while a mapped stick is absent |
 | `--vmid`, `--storage`, `--snippets` | the VM's id (the next free one), its disk's storage (the first of `local-zfs`, `local-lvm`, `local`), the snippets storage (`local`) |

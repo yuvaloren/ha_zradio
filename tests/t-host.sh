@@ -458,6 +458,23 @@ check "a running VM holds the one stick of its model by its USB port (host=<port
 echo "-- root's keys in the cloud-init file"
 node "$T/k9"; echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKeyFakeKeyFakeKeyFakeKeyFakeKeyFakeKey1234 me: the laptop #2' > "$T/k9/keys"; zvm "$T/k9" "${BASE[@]}" --run
 check "a key whose comment has a colon and a hash in it reaches cloud-init as that one string" bash -c '[ "$2" = 0 ] && python3 -c "import sys, yaml; k = yaml.safe_load(open(sys.argv[1]))[\"users\"][0][\"ssh_authorized_keys\"]; assert k == [\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKeyFakeKeyFakeKeyFakeKeyFakeKeyFakeKey1234 me: the laptop #2\"], k" "$1/store/snippets/zr2-zradio.yaml"' _ "$T/k9" "$RC"
+echo "-- the VM's place on the LAN: --vlan, --mac"
+node "$T/v1"; zvm "$T/v1" "${BASE[@]}" --run --vlan 8 --mac BC:24:11:90:30:7A --pair-mac BC:24:11:3A:4E:44
+check "--vlan and --mac are net0's; --pair-mac stays the pair link's" bash -c '[ "$2" = 0 ] && grep "^qm create" "$1/calls" | grep -q -- "--net0 virtio=BC:24:11:90:30:7A,bridge=vmbr0,tag=8 --ipconfig0 ip=dhcp --net1 virtio=BC:24:11:3A:4E:44,bridge=vmbrpair --ipconfig1 ip=10.20.30.6/24 "' _ "$T/v1" "$RC"
+node "$T/v2"; zvm "$T/v2" "${BASE[@]}" --vlan 8
+check "…the report names the VLAN, and the line for the same run without questions carries it" bash -c 'grep "WOULD qm create" "$1/out" | grep -q -- "--net0 virtio,bridge=vmbr0,tag=8 " ' _ "$T/v2"
+for bad in 0 4095 8a; do node "$T/v3"; zvm "$T/v3" "${BASE[@]}" --vlan "$bad"; check "--vlan $bad: refused" bash -c '[ "$2" = 2 ] && grep -q "^die: --vlan" "$1/out" && [ ! -s "$1/calls" ]' _ "$T/v3" "$RC"; done
+node "$T/v4"; zvm "$T/v4" "${BASE[@]}" --mac BC:24:11:90:30
+check "--mac that is none: refused" bash -c '[ "$2" = 2 ] && grep -q "^die: --mac " "$1/out"' _ "$T/v4" "$RC"
+node "$T/v5"; zvm "$T/v5" --name zr2 --initial-role standby --self 192.0.2.6/24 --peer 192.0.2.5 --vip 192.0.2.50/24 --gateway 192.0.2.1 --mac BC:24:11:90:30:7A --pair-mac BC:24:11:3A:4E:44
+check "--mac and --pair-mac without --pair-bridge (one interface, two MACs): refused" bash -c '[ "$2" = 2 ] && grep -q "^die: --mac and --pair-mac" "$1/out"' _ "$T/v5" "$RC"
+node "$T/v6"; zvm "$T/v6" --name zr2 --initial-role standby --self 192.0.2.6/24 --peer 192.0.2.5 --vip 192.0.2.50/24 --gateway 192.0.2.1 --mac BC:24:11:90:30:7A --vlan 30 --run
+check "…--mac alone there is that interface's" bash -c '[ "$2" = 0 ] && grep "^qm create" "$1/calls" | grep -q -- "--net0 virtio=BC:24:11:90:30:7A,bridge=vmbr0,tag=30 --ipconfig0 ip=192.0.2.6/24,gw=192.0.2.1 "' _ "$T/v6" "$RC"
+node "$T/v7"; peer_vm "$T/v7" 120 zradio1 primary; vmconf "$T/v7" nodeb/120 "net0: virtio=BC:24:11:EF:AE:AC,bridge=vmbr0,tag=8" "net1: virtio=BC:24:11:C9:DF:E2,bridge=vmbrpair" "ipconfig0: ip=dhcp" "ipconfig1: ip=10.20.30.5/24"; zvm "$T/v7" --run
+check "the pair's second VM is in the first one's VLAN, with no option saying so" bash -c '[ "$2" = 0 ] && grep "^qm create" "$1/calls" | grep -q -- "--net0 virtio,bridge=vmbr0,tag=8 --ipconfig0 ip=dhcp --net1 virtio,bridge=vmbrpair --ipconfig1 ip=10.20.30.6/24 "' _ "$T/v7" "$RC"; [ "$FAIL" = 0 ] || tail -5 "$T/v7/out"
+node "$T/v8"; peer_vm "$T/v8" 120 zradio1 primary; vmconf "$T/v8" nodeb/120 "net0: virtio=BC:24:11:EF:AE:AC,bridge=vmbr0,tag=8" "net1: virtio=BC:24:11:C9:DF:E2,bridge=vmbrpair" "ipconfig0: ip=dhcp" "ipconfig1: ip=10.20.30.5/24"; zvm "$T/v8" --run --bridge vmbr1
+check "…on another bridge than the first VM's, its VLAN is not taken along" bash -c '[ "$2" = 0 ] && grep "^qm create" "$1/calls" | grep -q -- "--net0 virtio,bridge=vmbr1 --ipconfig0 ip=dhcp "' _ "$T/v8" "$RC"
+
 echo "-- a USB Bluetooth adapter of the node"
 bt() { # bt <dir> <bus-port> <vid> <pid> <product> [iface]: an adapter known by its device class, or (iface) by its first interface's
   mkdir -p "$1/$2"; echo "$3" > "$1/$2/idVendor"; echo "$4" > "$1/$2/idProduct"; echo "$5" > "$1/$2/product"

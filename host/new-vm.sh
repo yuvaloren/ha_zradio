@@ -51,7 +51,8 @@ if [ -n "$PVMID" ]; then
   PC="$PVE/nodes/$PNODE/qemu-server/$PVMID.conf"
   pk=$(sed -n '/^\[/q; s/^ipconfig\([0-9]\):.*ip='"${P_SELF//./\\.}"'\/\([0-9]*\).*/\1 \2/p' "$PC" 2>/dev/null | head -1)
   pbr() { sed -n '/^\[/q; s/^net'"$1"':.*bridge=\([A-Za-z0-9._-]*\).*/\1/p' "$PC" | head -1; }
-  [ -n "$BRIDGE" ] || BRIDGE=$(pbr 0)        # net0 is on the first VM's bridge, however the addresses are given
+  [ -n "$BRIDGE" ] || BRIDGE=$(pbr 0)        # net0 is on the first VM's bridge, however the addresses are given,
+  [ -n "$VLAN" ] || [ "$BRIDGE" != "$(pbr 0)" ] || VLAN=$(sed -n '/^\[/q; s/^net0:.*,tag=\([0-9]*\).*/\1/p' "$PC" | head -1)      # and in its VLAN there
   if [ -n "$pk" ]; then                      # (none: the first VM has its address from DHCP, and so does this one)
     [ -n "$SELF" ] || [ -z "$P_PEER" ] || SELF="$P_PEER/${pk#* }"
     if [ "${pk% *}" = 0 ]; then [ -n "$GATEWAY" ] || GATEWAY=$(sed -n '/^\[/q; s/^ipconfig0:.*gw=\([0-9.]*\).*/\1/p' "$PC" | head -1)
@@ -154,7 +155,9 @@ case "$ROLE" in primary|standby) ;; *) die "--initial-role '$ROLE': primary (thi
 br_ok "$BRIDGE" || die "--bridge '$BRIDGE'"
 [ -z "$PAIR_BRIDGE" ] || br_ok "$PAIR_BRIDGE" || die "--pair-bridge '$PAIR_BRIDGE'"
 if [ $DHCP = 0 ] && [ -z "$PAIR_BRIDGE" ]; then ip4 "$GATEWAY" || die "without --pair-bridge the pair talks over the LAN on net0: --gateway A.B.C.D is needed with --self"; fi
-[ -z "$PAIR_MAC" ] || [[ "$PAIR_MAC" =~ ^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$ ]] || die "--pair-mac '$PAIR_MAC'"
+[ -z "$VLAN" ] || { [[ "$VLAN" =~ ^[0-9]{1,4}$ ]] && [ "$VLAN" -ge 1 ] && [ "$VLAN" -le 4094 ]; } || die "--vlan '$VLAN': the VLAN of $BRIDGE the VM is in (net0's tag), 1-4094"
+for m in "--mac $MAC" "--pair-mac $PAIR_MAC"; do [ -z "${m#* }" ] || [[ "${m#* }" =~ ^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$ ]] || die "${m% *} '${m#* }'"; done
+[ -z "$MAC" ] || [ -z "$PAIR_MAC" ] || [ -n "$PAIR_BRIDGE" ] || die "--mac and --pair-mac: without --pair-bridge the pair talks over net0, and both would be its MAC. Say one"
 [ -z "$VMID" ] || { [[ "$VMID" =~ ^[0-9]{3,9}$ ]] && [ "$VMID" -ge 100 ]; } || die "--vmid '$VMID'"
 [[ "$MEMORY" =~ ^[0-9]{3,6}$ ]] && [[ "$CORES" =~ ^[0-9]{1,2}$ ]] && [[ "$DISK" =~ ^[0-9]+G$ ]] || die "--memory MB, --cores N, --disk <n>G"
 for m in ${POWER[@]+"${POWER[@]}"}; do port_ok "$m" || die "--stick-power '$m': hub:port as uhubctl names them, like 1-3:2"; done
@@ -191,7 +194,7 @@ if [ $NOUSB = 0 ] && [ "$BT" != no ]; then
 fi
 # every answer as options: what a terminal-less run of the same would be, and what the confirmed run is started with
 ARGS=(--name "$NAME" --initial-role "$ROLE"); [ -z "$SELF" ] || ARGS+=(--self "$SELF"); [ -z "$PEER" ] || ARGS+=(--peer "$PEER")
-ARGS+=(--vip "$VIP" --vrid "$VRID" --priority "$PRIORITY" --bridge "$BRIDGE")
+ARGS+=(--vip "$VIP" --vrid "$VRID" --priority "$PRIORITY" --bridge "$BRIDGE"); [ -z "$VLAN" ] || ARGS+=(--vlan "$VLAN")
 [ -z "$BT" ] || ARGS+=("--$([ "$BT" = yes ] || echo no-)bluetooth")
 [ -z "$PAIR_BRIDGE" ] || ARGS+=(--pair-bridge "$PAIR_BRIDGE"); [ -z "$GATEWAY" ] || ARGS+=(--gateway "$GATEWAY")
 [ $FIRST = 0 ] || ARGS+=(--first); [ $START = 0 ] || ARGS+=(--start)
@@ -430,9 +433,11 @@ hook_setup "$VMID" "$NAME" no || exit 1
 bt_driver_off "$VMID" "$NAME" || exit 1
 
 echo "== 4. the VM $NAME ($VMID) =="
-if [ -n "$PAIR_BRIDGE" ]; then NETS=(--net0 "virtio,bridge=$BRIDGE" --ipconfig0 ip=dhcp --net1 "virtio${PAIR_MAC:+=$PAIR_MAC},bridge=$PAIR_BRIDGE" --ipconfig1 "ip=$SELF")
-elif [ $DHCP = 1 ]; then NETS=(--net0 "virtio${PAIR_MAC:+=$PAIR_MAC},bridge=$BRIDGE" --ipconfig0 ip=dhcp)
-else NETS=(--net0 "virtio${PAIR_MAC:+=$PAIR_MAC},bridge=$BRIDGE" --ipconfig0 "ip=$SELF,gw=$GATEWAY"); fi
+[ -n "$PAIR_BRIDGE" ] || [ -n "$MAC" ] || MAC=$PAIR_MAC          # without a link of its own the pair talks over net0
+NET0="virtio${MAC:+=$MAC},bridge=$BRIDGE${VLAN:+,tag=$VLAN}"
+if [ -n "$PAIR_BRIDGE" ]; then NETS=(--net0 "$NET0" --ipconfig0 ip=dhcp --net1 "virtio${PAIR_MAC:+=$PAIR_MAC},bridge=$PAIR_BRIDGE" --ipconfig1 "ip=$SELF")
+elif [ $DHCP = 1 ]; then NETS=(--net0 "$NET0" --ipconfig0 ip=dhcp)
+else NETS=(--net0 "$NET0" --ipconfig0 "ip=$SELF,gw=$GATEWAY"); fi
 USBS=(); i=0; for m in ${USE[@]+"${USE[@]}"}; do USBS+=("--usb$i" "$m"); i=$((i + 1)); done
 [ -z "$BT_USB" ] || USBS+=("--usb$i" "host=$BT_USB")
 do_ qm create "$VMID" --name "$NAME" --ostype l26 --machine q35 --bios ovmf --cores "$CORES" --memory "$MEMORY" --cpu host --scsihw virtio-scsi-single \
